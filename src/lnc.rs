@@ -312,9 +312,9 @@ fn stretch_passphrase(passphrase_entropy: &[u8]) -> Result<Vec<u8>, Box<dyn Erro
         (SCRYPT_N as f64).log2() as u8, // log2(N)
         SCRYPT_R,
         SCRYPT_P,
-        SCRYPT_KEY_LEN,
     ).map_err(|e| format!("Invalid scrypt params: {}", e))?;
-    
+
+    // scrypt derives the key length from the output buffer
     let mut output = vec![0u8; SCRYPT_KEY_LEN];
     scrypt(passphrase_entropy, passphrase_entropy, &params, &mut output)
         .map_err(|e| format!("scrypt failed: {}", e))?;
