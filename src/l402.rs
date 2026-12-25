@@ -6,7 +6,7 @@ use hex;
 
 #[cfg(feature = "rocket")]
 use crate::l402;
-use crate::caveats::{predicates, RequestBinding};
+use crate::caveats::{before_scope, predicates, RequestBinding};
 use crate::macaroon_util::{signing_key, verification_keys};
 
 pub const L402_TYPE_FREE: &str = "FREE";
@@ -76,6 +76,9 @@ fn macaroon_id_matches_payment_hash(id_bytes: &[u8], payment_hash: &PaymentHash)
 }
 
 /// Verify an L402 macaroon that carries exactly `caveats`, compared as text.
+///
+/// Caveats that make a token worth more have to come before its scope, as in
+/// [`RequestBinding::to_caveats`]. The holder of a token without them could add them after it.
 pub fn verify_l402(
     mac: &Macaroon,
     caveats: Vec<String>,
@@ -85,10 +88,11 @@ pub fn verify_l402(
     // verify() checks macaroon ⊆ required; nothing checks the reverse, so a
     // duplicate can pad the count in place of a missing caveat.
     let mac_predicates = predicates(mac);
-    for required in &caveats {
-        if !mac_predicates.iter().any(|p| *p == required.as_bytes()) {
-            return Err("Error validating macaroon: Caveats don't match".into());
-        }
+    let contains = |predicates: &[&[u8]], caveat: &String| predicates.contains(&caveat.as_bytes());
+    if !caveats.iter().all(|required| contains(&mac_predicates, required))
+        || !before_scope(&caveats).iter().all(|required| contains(before_scope(&mac_predicates), required))
+    {
+        return Err("Error validating macaroon: Caveats don't match".into());
     }
 
     let mut verifier = Verifier::default();

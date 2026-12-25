@@ -95,11 +95,17 @@ mod tests {
             (
                 b"ngx_l402 golden vector root key!".to_vec(),
                 PaymentPreimage([0x11; 32]),
+                RequestBinding::realm("api", "POST").with_expiry(Some(4_102_444_800)),
+                "MDAxMmxvY2F0aW9uIEw0MDIKMDAzMGlkZW50aWZpZXIgAtRJox-7JnyPNS6ZaKeePl_JXBu-qlAv1kVOveWkvtwKMDAxNGNpZCBSZWFsbSA9IGFwaQowMDFkY2lkIFJlcXVlc3RNZXRob2QgPSBQT1NUCjAwMWZjaWQgRXhwaXJlc0F0ID0gNDEwMjQ0NDgwMAowMDJmc2lnbmF0dXJlIGJB4dh83W34TJ_7H8tyo2gec_c35tMbvLKWF_nVYgZ1Cg==",
+            ),
+            (
+                b"ngx_l402 golden vector root key!".to_vec(),
+                PaymentPreimage([0x11; 32]),
                 RequestBinding::realm("api", "POST")
                     .with_bound("McpTool", "search")
                     .unwrap()
                     .with_expiry(Some(4_102_444_800)),
-                "MDAxMmxvY2F0aW9uIEw0MDIKMDAzMGlkZW50aWZpZXIgAtRJox-7JnyPNS6ZaKeePl_JXBu-qlAv1kVOveWkvtwKMDAxNGNpZCBSZWFsbSA9IGFwaQowMDFkY2lkIFJlcXVlc3RNZXRob2QgPSBQT1NUCjAwMTljaWQgTWNwVG9vbCA9IHNlYXJjaAowMDFmY2lkIEV4cGlyZXNBdCA9IDQxMDI0NDQ4MDAKMDAyZnNpZ25hdHVyZSDAbqK7Nde2qH186okJ8-PVf3TIjbO8abL9unrqOzkB1wo=",
+                "MDAxMmxvY2F0aW9uIEw0MDIKMDAzMGlkZW50aWZpZXIgAtRJox-7JnyPNS6ZaKeePl_JXBu-qlAv1kVOveWkvtwKMDAxOWNpZCBNY3BUb29sID0gc2VhcmNoCjAwMTRjaWQgUmVhbG0gPSBhcGkKMDAxZGNpZCBSZXF1ZXN0TWV0aG9kID0gUE9TVAowMDFmY2lkIEV4cGlyZXNBdCA9IDQxMDI0NDQ4MDAKMDAyZnNpZ25hdHVyZSBZeOkzrWxGb8HO-0U311etzNl2QwQkAteTurb4JQidlAo=",
             ),
         ]
     }

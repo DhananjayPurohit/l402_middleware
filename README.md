@@ -91,11 +91,14 @@ token minted for a different route. `RequestBinding::verifier` is the single
 place that guard lives, and the bypass tests at the bottom of `caveats.rs` cover
 it.
 
-**Bound caveats are checked by `verify_l402_binding`.** A caveat added with
-`with_bound` must be present and carry exactly the bound value; a token without
-it, or bound to another value, is rejected. That check runs in
-`RequestBinding::check_bound`, outside the `Verifier`, so code that builds its
-own verifier from `binding.verifier()` must call `check_bound` too.
+**Bound caveats are checked by `verify_l402_binding`.** A token must have been
+sold with every caveat added by `with_bound`, and with exactly the bound value.
+Whoever holds a token can add caveats to it, but only at the end. So
+`to_caveats` puts the bound ones first, and one that comes after the scope
+doesn't count. Bound tokens that were sold before version 2.3.8 had it there and
+have to be bought again. The check runs in `RequestBinding::check_bound`,
+outside the `Verifier`, so code that builds its own verifier from
+`binding.verifier()` must call `check_bound` too.
 
 
 ## Installation

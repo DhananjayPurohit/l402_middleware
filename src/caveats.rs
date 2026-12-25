@@ -94,8 +94,8 @@ impl RequestBinding {
     ///
     /// [`crate::l402::verify_l402_binding`] enforces a bound caveat like scope
     /// and method: exact match, any other value for the same key is rejected,
-    /// and so is a token that doesn't carry the key at all. Setting a key twice
-    /// keeps the last value.
+    /// and so is a token that wasn't sold with the key at all. Setting a key
+    /// twice keeps the last value.
     ///
     /// Returns `None` if `key` is empty, contains whitespace or `=`, or is one
     /// of the caveats this module already owns (`RequestPath`, `Realm`,
@@ -121,43 +121,41 @@ impl RequestBinding {
     }
 
     /// The caveats to bake into the macaroon at mint time.
+    ///
+    /// The bound ones come before the scope. The holder of a token can only add
+    /// caveats after it, so that is how [`RequestBinding::check_bound`] knows
+    /// which ones the token was sold with. Keep them there if you add your own.
     pub fn to_caveats(&self) -> Vec<String> {
-        let mut caveats = vec![
-            self.scope.caveat(),
-            format!("RequestMethod = {}", self.method),
-        ];
-        caveats.extend(self.bound_caveats());
+        let mut caveats: Vec<String> = self.bound_caveats().collect();
+        caveats.push(self.scope.caveat());
+        caveats.push(format!("RequestMethod = {}", self.method));
         if let Some(ts) = self.expires_at {
             caveats.push(format!("ExpiresAt = {}", ts));
         }
         caveats
     }
 
-    /// Check `mac` against the bound caveats: every bound key must appear, and
-    /// every caveat under a bound key must carry exactly the bound value.
+    /// Check `mac` against the bound caveats: every bound key must appear before
+    /// the scope, and every caveat under a bound key must carry exactly the
+    /// bound value.
     ///
     /// This runs outside the [`Verifier`] because a verifier only judges caveats
     /// that are present — a token minted before the binding existed (no
-    /// `McpTool` at all) would pass.
+    /// `McpTool` at all) would pass. After the scope the caveat proves nothing,
+    /// because whoever holds a token can add it there. That also excludes bound
+    /// tokens that were sold before version 2.3.8, which had it there.
     /// [`crate::l402::verify_l402_binding`] runs it on every verification.
     pub fn check_bound(&self, mac: &Macaroon) -> Result<(), String> {
-        if self.bound.is_empty() {
-            return Ok(());
-        }
         let predicates = predicates(mac);
+        let sold = before_scope(&predicates);
         for (key, value) in &self.bound {
             let prefix = format!("{} = ", key);
-            let mut seen = false;
-            for p in &predicates {
-                if let Some(v) = p.strip_prefix(prefix.as_bytes()) {
-                    if v != value.as_bytes() {
-                        return Err(format!("macaroon is bound to a different {}", key));
-                    }
-                    seen = true;
-                }
+            let mut values = predicates.iter().filter_map(|p| p.strip_prefix(prefix.as_bytes()));
+            if values.any(|v| v != value.as_bytes()) {
+                return Err(format!("macaroon is bound to a different {}", key));
             }
-            if !seen {
-                return Err(format!("macaroon is missing required caveat {}", key));
+            if !sold.iter().any(|p| p.starts_with(prefix.as_bytes())) {
+                return Err(format!("macaroon was not sold with required caveat {}", key));
             }
         }
         Ok(())
@@ -206,6 +204,13 @@ pub(crate) fn predicates(mac: &Macaroon) -> Vec<&[u8]> {
 fn reserved_key(predicate: &[u8]) -> Option<&'static str> {
     let key = std::str::from_utf8(predicate).ok()?.split('=').next()?.trim();
     RESERVED_KEYS.into_iter().find(|reserved| *reserved == key)
+}
+
+/// The caveats in front of the first one this module owns. The holder of a token with a scope
+/// can't add any there.
+pub(crate) fn before_scope<C: AsRef<[u8]>>(caveats: &[C]) -> &[C] {
+    let scope = caveats.iter().position(|c| reserved_key(c.as_ref()).is_some());
+    &caveats[..scope.unwrap_or(caveats.len())]
 }
 
 /// Whether a token with these caveats is limited to a scope and a method.
@@ -434,6 +439,50 @@ mod tests {
     }
 
     #[test]
+    fn holder_cannot_add_a_bound_caveat() {
+        let plain = RequestBinding::path("/mcp", "POST");
+        let bound = |binding: &RequestBinding| binding.clone().with_bound("McpTool", "summarize").unwrap();
+        for sold in [plain.clone(), plain.clone().with_bound("McpMethod", "tools/call").unwrap()] {
+            let wanted = bound(&sold);
+            let (mac, preimage) = mint(sold.to_caveats());
+            let mac = append(mac, "McpTool = summarize");
+            assert!(verify_l402_binding(&mac, &wanted, ROOT_KEY.to_vec(), preimage).is_err());
+            assert!(verify_l402(&mac, wanted.to_caveats(), ROOT_KEY.to_vec(), preimage).is_err());
+
+            // It still is what it was sold as.
+            assert!(verify_l402_binding(&mac, &sold, ROOT_KEY.to_vec(), preimage).is_ok());
+
+            let (mac, preimage) = mint(wanted.to_caveats());
+            assert!(verify_l402_binding(&mac, &wanted, ROOT_KEY.to_vec(), preimage).is_ok());
+            assert!(verify_l402(&mac, wanted.to_caveats(), ROOT_KEY.to_vec(), preimage).is_ok());
+        }
+    }
+
+    #[test]
+    fn bound_caveats_verify_in_any_order_and_after_custom_ones() {
+        let binding = |keys: [&str; 2]| {
+            let binding = RequestBinding::path("/mcp", "POST");
+            keys.iter().fold(binding, |b, key| b.with_bound(*key, "x").unwrap())
+        };
+        let mut caveats = vec!["Customer = 7".to_string()];
+        caveats.extend(binding(["McpTool", "McpMethod"]).to_caveats());
+        let (mac, preimage) = mint(caveats);
+        let mac = append(mac, "ExpiresAt = 4102444800");
+        let other_order = binding(["McpMethod", "McpTool"]);
+        assert!(verify_l402_binding(&mac, &other_order, ROOT_KEY.to_vec(), preimage).is_ok());
+    }
+
+    #[test]
+    fn bound_token_sold_before_2_3_8_only_works_without_requirement() {
+        // The bound caveat came last, just where a holder adds one.
+        let sold = ["RequestPath = /mcp", "RequestMethod = POST", "McpTool = search"];
+        let (mac, preimage) = mint_2_3_7(&sold.map(String::from));
+        let plain = RequestBinding::path("/mcp", "POST");
+        assert!(verify_l402_binding(&mac, &tool("search"), ROOT_KEY.to_vec(), preimage).is_err());
+        assert!(verify_l402_binding(&mac, &plain, ROOT_KEY.to_vec(), preimage).is_ok());
+    }
+
+    #[test]
     fn bound_token_still_verifies_without_requirement() {
         // An extra caveat only narrows a token; a binding that doesn't ask for
         // McpTool treats it like any other attenuation.
@@ -493,7 +542,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             b.to_caveats(),
-            vec!["RequestPath = /a", "RequestMethod = GET", "McpTool = b"]
+            vec!["McpTool = b", "RequestPath = /a", "RequestMethod = GET"]
         );
     }
 }
