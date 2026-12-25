@@ -88,8 +88,9 @@ impl LNClientConn {
         &self,
         ln_invoice: lnrpc::Invoice,
     ) -> Result<(String, PaymentHash), Box<dyn Error + Send + Sync>> {
-        let client = &mut self.ln_client.lock().await;
-        let ln_client_invoice = &mut client.add_invoice(ln_invoice).await?;
+        // Don't hold the lock while the node works on it, or everyone else waits as well.
+        let pending = self.ln_client.lock().await.add_invoice(ln_invoice);
+        let ln_client_invoice = pending.await?;
 
         let invoice = &ln_client_invoice.payment_request;
         let hash: [u8; 32] = ln_client_invoice.r_hash.clone().try_into().map_err(|_| "Invalid length for r_hash, must be 32 bytes")?;
@@ -134,5 +135,41 @@ mod tests {
             result.is_err(),
             "a backend without a lookup_invoice override must reject auto-detect"
         );
+    }
+
+    // A node that only answers once it has two requests.
+    struct PairClient(Arc<tokio::sync::Barrier>);
+
+    impl LNClient for PairClient {
+        fn add_invoice(
+            &self,
+            _invoice: lnrpc::Invoice,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = Result<lnrpc::AddInvoiceResponse, Box<dyn Error + Send + Sync>>>
+                    + Send,
+            >,
+        > {
+            let barrier = Arc::clone(&self.0);
+            Box::pin(async move {
+                barrier.wait().await;
+                Ok(lnrpc::AddInvoiceResponse { r_hash: vec![0; 32], ..Default::default() })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn invoices_do_not_wait_for_each_other() {
+        // The middleware makes a connection like this for each request.
+        let conn = LNClientConn {
+            ln_client: Arc::new(Mutex::new(PairClient(Arc::new(tokio::sync::Barrier::new(2))))),
+        };
+        let both = async {
+            tokio::join!(conn.generate_invoice(Default::default()), conn.generate_invoice(Default::default()))
+        };
+        let (first, second) = tokio::time::timeout(std::time::Duration::from_secs(5), both)
+            .await
+            .expect("the second request waits for the first");
+        assert!(first.is_ok() && second.is_ok());
     }
 }

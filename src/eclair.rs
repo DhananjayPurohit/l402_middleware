@@ -2,12 +2,16 @@ use std::{error::Error, sync::Arc};
 use tokio::sync::Mutex;
 use std::future::Future;
 use std::pin::Pin;
+use std::time::Duration;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use crate::lndrpc::lnrpc;
 use base64::{Engine as _, engine::general_purpose};
 
 use crate::lnclient;
+
+/// How long the node may take to answer. Someone is waiting for every call.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 
 #[derive(Debug, Clone)]
 pub struct EclairOptions {
@@ -57,7 +61,7 @@ impl EclairWrapper {
         println!("Eclair client connecting to {}", eclair_options.api_url);
 
         // Test connection by making a simple API call
-        let client = Client::new();
+        let client = Client::builder().timeout(REQUEST_TIMEOUT).build()?;
         let test_url = format!("{}/getinfo", eclair_options.api_url);
         
         let auth_header = format!(":{}", eclair_options.password);
@@ -208,5 +212,36 @@ impl lnclient::LNClient for EclairWrapper {
                 Ok(None)
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn calls_to_a_node_that_never_answers_fail() {
+        // Connecting works, but nobody reads the request.
+        let node = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = lnclient::LNClientConfig {
+            ln_client_type: "ECLAIR".to_string(),
+            lnd_config: None,
+            lnurl_config: None,
+            nwc_config: None,
+            cln_config: None,
+            bolt12_config: None,
+            eclair_config: Some(EclairOptions {
+                api_url: format!("http://{}", node.local_addr().unwrap()),
+                password: String::new(),
+            }),
+            root_key: vec![7; 32],
+        };
+        let calls = async {
+            let client = EclairWrapper::new_client(&config).await.unwrap();
+            let client = client.lock().await;
+            assert!(client.add_invoice(lnrpc::Invoice::default()).await.is_err());
+            assert!(client.lookup_invoice(vec![0; 32]).await.is_err());
+        };
+        tokio::time::timeout(Duration::from_secs(10), calls).await.expect("a call hangs");
     }
 }

@@ -73,14 +73,19 @@ l402::verify_l402_binding(&mac, &binding, root_key, preimage)?;
 **Bind the method.** A binding always carries `RequestMethod`, so a token bought
 for `GET` will not satisfy a `POST`. Hand-rolled caveat lists frequently omit
 this, and a token that ignores the method is a token that can be replayed
-against a different handler on the same path.
+against a different handler on the same path. `verify_l402_binding` rejects
+tokens that were sold without a scope or a method. Those sold before version
+2.3.8 can't be told apart and keep working for every method; to end them, change
+the root key.
 
-**Use `verify_l402_binding` where scope matters.** The older `verify_l402`
-exact-matches whatever caveat strings you hand it. It cannot evaluate
-`ExpiresAt` — it compares the string, so an expired token still matches — and it
-has no notion of realms. `verify_l402_binding` enforces scope and method by
-exact match, checks expiry against the clock, and rejects any scope or method
-predicate it was not given rather than letting it pass.
+**Use `verify_l402_binding` where scope matters.** The older `verify_l402`,
+which the Rocket middleware uses, exact-matches whatever caveat strings you hand
+it. It rejects an `ExpiresAt` that has passed, but only accepts the very same
+`ExpiresAt` that the token was sold with, so an expiry that moves with the clock
+never matches, and it has no notion of realms. `verify_l402_binding` enforces
+scope and method by exact match, checks the expiry that the token carries, and
+rejects any scope or method predicate it was not given rather than letting it
+pass.
 
 That last part is the security-critical one: a verifier that lets an unknown
 `RequestPath` or `Realm` predicate fall through to "satisfied" will accept a
@@ -88,11 +93,14 @@ token minted for a different route. `RequestBinding::verifier` is the single
 place that guard lives, and the bypass tests at the bottom of `caveats.rs` cover
 it.
 
-**Bound caveats are checked by `verify_l402_binding`.** A caveat added with
-`with_bound` must be present and carry exactly the bound value; a token without
-it, or bound to another value, is rejected. That check runs in
-`RequestBinding::check_bound`, outside the `Verifier`, so code that builds its
-own verifier from `binding.verifier()` must call `check_bound` too.
+**Bound caveats are checked by `verify_l402_binding`.** A token must have been
+sold with every caveat added by `with_bound`, and with exactly the bound value.
+Whoever holds a token can add caveats to it, but only at the end. So
+`to_caveats` puts the bound ones first, and one that comes after the scope
+doesn't count. Bound tokens that were sold before version 2.3.8 had it there and
+have to be bought again. The check runs in `RequestBinding::check_bound`,
+outside the `Verifier`, so code that builds its own verifier from
+`binding.verifier()` must call `check_bound` too.
 
 
 ## Installation
@@ -100,22 +108,55 @@ own verifier from `binding.verifier()` must call `check_bound` too.
 Add the crate to your `Cargo.toml`:
 ```toml
 [dependencies]
-l402_middleware = "2.3.7"
+l402_middleware = "2.3.8"
 ```
 
 By using the no-accept-authenticate-required feature, the check for the Accept-Authenticate header can be bypassed, allowing L402 to be treated as the default authentication option.
 ```toml
 [dependencies]
-l402_middleware = { version = "2.3.7", features = ["no-accept-authenticate-required"] }
+l402_middleware = { version = "2.3.8", features = ["no-accept-authenticate-required"] }
 ```
 
 The Rocket integration (Fairing, request guards, demo server) is behind the `rocket` feature, which is on by default. Library consumers that only call the handler functions (e.g. ngx_l402) can disable default features to drop rocket from their dependency tree:
 ```toml
 [dependencies]
-l402_middleware = { version = "2.3.7", default-features = false }
+l402_middleware = { version = "2.3.8", default-features = false }
 ```
 
 Ensure that you create a `.env` file based on the provided `.env_example` and configure all the necessary environment variables.
+
+`ROOT_KEY` signs every token, so whoever knows or guesses it can make tokens without paying. Set it to at least 32 random bytes, e.g. from `openssl rand -hex 32`. A blank one is refused. Changing it invalidates every token sold so far.
+
+### Upgrading from 2.3.7: `libmacaroon` replaces `macaroon`
+
+`macaroon` 0.3 depends on `sodiumoxide`, which is no longer maintained, so 2.3.8
+uses `libmacaroon` 0.4. The `Macaroon` and `Verifier` types come from there in:
+
+- `utils::parse_l402_header` and `utils::get_macaroon_from_string`
+- `l402::verify_l402`, `l402::verify_l402_binding` and
+  `l402::verify_l402_with_verifier`
+- `RequestBinding::verifier` and `RequestBinding::check_bound`
+
+Code that only passes these values on compiles as before. If your project uses
+the `macaroon` crate itself, replace it:
+```toml
+[dependencies]
+l402_middleware = "2.3.8"
+libmacaroon = { version = "0.4", default-features = false } # instead of macaroon = "0.3"
+```
+
+Then rename `macaroon::` to `libmacaroon::` in your code and adapt the calls:
+
+- `ByteString` is gone. Pass `&str` or `&[u8]`, and expect `&[u8]` back:
+  `mac.identifier()` instead of `mac.identifier().0`.
+- `Verifier::verify` takes `&[]` instead of `vec![]`.
+- `macaroon::initialize()` is no longer needed. Remove it.
+
+`libmacaroon` lists [all the differences](https://github.com/connyay/libmacaroon/blob/v0.4.0/README.md#api-changes-from-macaroon-030).
+
+The token format is the same, so the new crate doesn't invalidate tokens you
+have sold. Only those with a `with_bound` caveat have to be bought again, for
+the reason given under [Caveats](#caveats-what-a-token-is-bound-to).
 
 ## Example
 ```rust
@@ -128,6 +169,7 @@ use rocket::Request;
 use dotenv::dotenv;
 use std::env;
 use std::sync::Arc;
+use std::time::Duration;
 use reqwest::Client;
 
 use l402_middleware::{l402, lnclient, lnd, lnurl, nwc, cln, bolt12, eclair, middleware};
@@ -147,6 +189,7 @@ pub struct FiatRateConfig {
 
 impl FiatRateConfig {
      // Converts fiat amount to BTC equivalent in millisats. Customization possible for different API endpoints.
+    // Returns 0 if there is no price, and then the middleware answers with an error instead of an invoice.
     pub async fn fiat_to_btc_amount_func(&self) -> i64 {
         // Return the minimum sats if the amount is invalid.
         if self.amount <= 0.0 {
@@ -154,22 +197,32 @@ impl FiatRateConfig {
         }
 
         // API request to get BTC equivalent of the fiat amount.
+        // Every request without a token gets here, so cache the rate if you expect many.
         let url = format!(
             "https://blockchain.info/tobtc?currency={}&value={}",
             self.currency, self.amount
         );
 
-        match Client::new().get(&url).send().await {
-            Ok(res) => {
-                let body = res.text().await.unwrap_or_else(|_| MIN_SATS_TO_BE_PAID.to_string());
-                match body.parse::<f64>() {
-                    Ok(amount_in_btc) => ((SATS_PER_BTC as f64 * amount_in_btc) * MSAT_PER_SAT as f64) as i64,
-                    Err(_) => MIN_SATS_TO_BE_PAID * MSAT_PER_SAT,
-                }
+        match fetch(&url).await {
+            Ok(body) => btc_to_msat(&body).unwrap_or(0),
+            Err(error) => {
+                eprintln!("Exchange rate lookup failed: {}", error);
+                0
             }
-            Err(_) => MIN_SATS_TO_BE_PAID * MSAT_PER_SAT,
         }
     }
+}
+
+async fn fetch(url: &str) -> reqwest::Result<String> {
+    let client = Client::builder().timeout(Duration::from_secs(10)).build()?;
+    client.get(url).send().await?.error_for_status()?.text().await
+}
+
+// The amount in millisats, or None if the API sent anything but a positive number.
+fn btc_to_msat(amount_in_btc: &str) -> Option<i64> {
+    let amount: f64 = amount_in_btc.trim().parse().ok()?;
+    let msat = (amount * SATS_PER_BTC as f64 * MSAT_PER_SAT as f64).round();
+    (msat.is_finite() && msat > 0.0).then_some(msat as i64)
 }
 
 // Caveats the macaroon will carry. Customize as authentication needs require —
@@ -219,6 +272,11 @@ fn protected(l402_info: l402::L402Info) -> (Status, Json<Response>) {
     (status, Json(response))
 }
 
+// A variable that is set but left blank, as in .env_example, counts as unset.
+fn optional_env(name: &str) -> Option<String> {
+    env::var(name).ok().filter(|value| !value.trim().is_empty())
+}
+
 #[launch]
 pub async fn rocket() -> rocket::Rocket<rocket::Build> {
      // Load environment variables from .env file
@@ -246,8 +304,8 @@ pub async fn rocket() -> rocket::Rocket<rocket::Build> {
         },
         "LND" => {
             // Check if using LNC
-            let lnc_pairing_phrase = env::var("LNC_PAIRING_PHRASE").ok();
-            let lnc_mailbox_server = env::var("LNC_MAILBOX_SERVER").ok();
+            let lnc_pairing_phrase = optional_env("LNC_PAIRING_PHRASE");
+            let lnc_mailbox_server = optional_env("LNC_MAILBOX_SERVER");
             
             // Configure based on connection type
             let lnd_options = if lnc_pairing_phrase.is_some() {
@@ -266,7 +324,7 @@ pub async fn rocket() -> rocket::Rocket<rocket::Build> {
                     address: Some(env::var("LND_ADDRESS").expect("LND_ADDRESS not found in .env")),
                     macaroon_file: Some(env::var("MACAROON_FILE_PATH").expect("MACAROON_FILE_PATH not found in .env")),
                     cert_file: Some(env::var("CERT_FILE_PATH").expect("CERT_FILE_PATH not found in .env")),
-                    socks5_proxy: env::var("SOCKS5_PROXY").ok(), // Optional: e.g., "127.0.0.1:9050" for Tor
+                    socks5_proxy: optional_env("SOCKS5_PROXY"), // Optional: e.g., "127.0.0.1:9050" for Tor
                     lnc_pairing_phrase: None,
                     lnc_mailbox_server: None,
                 }

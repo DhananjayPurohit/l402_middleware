@@ -1,12 +1,13 @@
 use lightning::types::payment::{PaymentHash, PaymentPreimage};
-use macaroon::{Macaroon, Verifier, MacaroonKey, Caveat};
+use libmacaroon::{Macaroon, MacaroonError, MacaroonKey, Verifier};
 #[cfg(feature = "rocket")]
 use rocket::{request, Request};
 use hex;
 
 #[cfg(feature = "rocket")]
 use crate::l402;
-use crate::caveats::RequestBinding;
+use crate::caveats::{before_scope, has_expired, predicates, RequestBinding};
+use crate::macaroon_util::{signing_key, verification_keys};
 
 pub const L402_TYPE_FREE: &str = "FREE";
 pub const L402_TYPE_PAYMENT_REQUIRED: &str = "PAYMENT REQUIRED";
@@ -74,6 +75,11 @@ fn macaroon_id_matches_payment_hash(id_bytes: &[u8], payment_hash: &PaymentHash)
     }
 }
 
+/// Verify an L402 macaroon that carries exactly `caveats`, compared as text. If there is an
+/// `ExpiresAt` among them, it must not have passed.
+///
+/// Caveats that make a token worth more have to come before its scope, as in
+/// [`RequestBinding::to_caveats`]. The holder of a token without them could add them after it.
 pub fn verify_l402(
     mac: &Macaroon,
     caveats: Vec<String>,
@@ -82,44 +88,49 @@ pub fn verify_l402(
 ) -> Result<(), Box<dyn std::error::Error>> {
     // verify() checks macaroon ⊆ required; nothing checks the reverse, so a
     // duplicate can pad the count in place of a missing caveat.
-    let mac_predicates: Vec<Vec<u8>> = mac
-        .first_party_caveats()
-        .into_iter()
-        .filter_map(|c| match c {
-            Caveat::FirstParty(fp) => Some(fp.predicate().0),
-            _ => None,
-        })
-        .collect();
-
-    for required in &caveats {
-        if !mac_predicates.iter().any(|p| p.as_slice() == required.as_bytes()) {
-            return Err("Error validating macaroon: Caveats don't match".into());
-        }
+    let mac_predicates = predicates(mac);
+    let contains = |predicates: &[&[u8]], caveat: &String| predicates.contains(&caveat.as_bytes());
+    if !caveats.iter().all(|required| contains(&mac_predicates, required))
+        || !before_scope(&caveats).iter().all(|required| contains(before_scope(&mac_predicates), required))
+    {
+        return Err("Error validating macaroon: Caveats don't match".into());
+    }
+    if caveats.iter().any(|caveat| has_expired(caveat.as_bytes())) {
+        return Err("Error validating macaroon: The token has expired".into());
     }
 
-    let mac_key = MacaroonKey::generate(&root_key);
     let mut verifier = Verifier::default();
-    
     for caveat in caveats {
-        verifier.satisfy_exact(caveat.into());
+        verifier.satisfy_exact(caveat);
     }
+    verify_l402_with_verifier(mac, &mut verifier, root_key, preimage)
+}
 
-    match verifier.verify(&mac, &mac_key, Default::default()) {
-        Ok(_) => {
-            let payment_hash: PaymentHash = PaymentHash::from(preimage);
-            let id_bytes = &mac.identifier().clone().0;
-            if macaroon_id_matches_payment_hash(id_bytes, &payment_hash) {
-                Ok(())
-            } else {
-                Err(format!(
-                    "Invalid PaymentHash {} for macaroon {}",
-                    hex::encode(payment_hash.0), hex::encode(id_bytes)
-                ).into())
-            }
-        },
-        Err(error) => {
-            Err(format!("Error validating macaroon: {:?}", error).into())
+/// Check that `mac` is signed with one of `keys`, that `verifier` accepts its caveats, and
+/// that `preimage` pays for it.
+fn verify_with_keys(
+    mac: &Macaroon,
+    verifier: &Verifier,
+    keys: &[MacaroonKey],
+    preimage: PaymentPreimage,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut result = Err(MacaroonError::InvalidSignature);
+    for key in keys {
+        if matches!(result, Err(MacaroonError::InvalidSignature)) {
+            result = verifier.verify(mac, key, &[]);
         }
+    }
+    result.map_err(|error| format!("Error validating macaroon: {:?}", error))?;
+
+    let payment_hash: PaymentHash = PaymentHash::from(preimage);
+    let id_bytes = mac.identifier();
+    if macaroon_id_matches_payment_hash(id_bytes, &payment_hash) {
+        Ok(())
+    } else {
+        Err(format!(
+            "Invalid PaymentHash {} for macaroon {}",
+            hex::encode(payment_hash.0), hex::encode(id_bytes)
+        ).into())
     }
 }
 
@@ -168,7 +179,7 @@ mod tests {
     #[test]
     fn every_required_caveat_must_be_present() {
         use lightning::types::payment::{PaymentHash, PaymentPreimage};
-        use macaroon::{ByteString, Macaroon, MacaroonKey};
+        use libmacaroon::{Macaroon, MacaroonKey};
 
         let root_key = vec![7u8; 32];
         let key = MacaroonKey::generate(&root_key);
@@ -176,10 +187,9 @@ mod tests {
         let payment_hash = PaymentHash::from(preimage);
 
         let mint = |caveats: &[&str]| {
-            let mut mac =
-                Macaroon::create(Some("L402".into()), &key, payment_hash.0.into()).unwrap();
+            let mut mac = Macaroon::create(Some("L402"), &key, payment_hash.0).unwrap();
             for c in caveats {
-                mac.add_first_party_caveat(ByteString::from(*c));
+                mac.add_first_party_caveat(*c).unwrap();
             }
             mac
         };
@@ -226,6 +236,11 @@ mod tests {
 /// Prefer this over [`verify_l402_with_verifier`] unless you need a bespoke
 /// verifier: it keeps the security-critical caveat policy in this crate, so
 /// consumers can't accidentally omit the guard.
+///
+/// A token that was sold without a scope or a method is rejected. One that was
+/// sold before version 2.3.8 still works, for every path or method that its
+/// caveats allow: its holder could add the missing caveat, so requiring one
+/// would stop nobody. Only a new root key ends such tokens.
 pub fn verify_l402_binding(
     mac: &Macaroon,
     binding: &RequestBinding,
@@ -233,34 +248,20 @@ pub fn verify_l402_binding(
     preimage: PaymentPreimage,
 ) -> Result<(), Box<dyn std::error::Error>> {
     binding.check_bound(mac)?;
-    let mut verifier = binding.verifier();
-    verify_l402_with_verifier(mac, &mut verifier, root_key, preimage)
+    let key = signing_key(&root_key, &binding.to_caveats())?;
+    verify_with_keys(mac, &binding.verifier(), &[key], preimage)
 }
 
-/// Verify L402 using a provided Verifier instance
+/// Verify L402 using a provided Verifier instance.
+///
+/// A verifier only judges the caveats that a token has, so it accepts one that lacks a scope,
+/// a method or a bound caveat. If that matters, use [`verify_l402_binding`].
 pub fn verify_l402_with_verifier(
     mac: &Macaroon,
     verifier: &mut Verifier,
     root_key: Vec<u8>,
     preimage: PaymentPreimage,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mac_key = MacaroonKey::generate(&root_key);
-    
-    match verifier.verify(&mac, &mac_key, Default::default()) {
-        Ok(_) => {
-            let payment_hash: PaymentHash = PaymentHash::from(preimage);
-            let id_bytes = &mac.identifier().clone().0;
-            if macaroon_id_matches_payment_hash(id_bytes, &payment_hash) {
-                Ok(())
-            } else {
-                Err(format!(
-                    "Invalid PaymentHash {} for macaroon {}",
-                    hex::encode(payment_hash.0), hex::encode(id_bytes)
-                ).into())
-            }
-        },
-        Err(error) => {
-            Err(format!("Error validating macaroon: {:?}", error).into())
-        }
-    }
+    let keys = verification_keys(&root_key, &predicates(mac))?;
+    verify_with_keys(mac, verifier, &keys, preimage)
 }

@@ -14,11 +14,11 @@
 //! it fall through — otherwise a token minted for one route/realm/method would
 //! validate against another (an auth bypass). That guard lives in exactly one
 //! place — `RequestBinding::verifier` — and is covered by the bypass tests at
-//! the bottom of this file. Bound caveats can't be guarded there (the general
-//! callback is a plain `fn` and doesn't know the binding's keys), so
+//! the bottom of this file. Bound caveats can't be guarded there (a verifier
+//! only judges the caveats a token carries, so it can't require one), so
 //! `RequestBinding::check_bound` enforces them; `verify_l402_binding` runs both.
 
-use macaroon::{Caveat, Macaroon, Verifier};
+use libmacaroon::{Macaroon, Verifier};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The protection space a macaroon is bound to.
@@ -94,8 +94,8 @@ impl RequestBinding {
     ///
     /// [`crate::l402::verify_l402_binding`] enforces a bound caveat like scope
     /// and method: exact match, any other value for the same key is rejected,
-    /// and so is a token that doesn't carry the key at all. Setting a key twice
-    /// keeps the last value.
+    /// and so is a token that wasn't sold with the key at all. Setting a key
+    /// twice keeps the last value.
     ///
     /// Returns `None` if `key` is empty, contains whitespace or `=`, or is one
     /// of the caveats this module already owns (`RequestPath`, `Realm`,
@@ -121,51 +121,41 @@ impl RequestBinding {
     }
 
     /// The caveats to bake into the macaroon at mint time.
+    ///
+    /// The bound ones come before the scope. The holder of a token can only add
+    /// caveats after it, so that is how [`RequestBinding::check_bound`] knows
+    /// which ones the token was sold with. Keep them there if you add your own.
     pub fn to_caveats(&self) -> Vec<String> {
-        let mut caveats = vec![
-            self.scope.caveat(),
-            format!("RequestMethod = {}", self.method),
-        ];
-        caveats.extend(self.bound_caveats());
+        let mut caveats: Vec<String> = self.bound_caveats().collect();
+        caveats.push(self.scope.caveat());
+        caveats.push(format!("RequestMethod = {}", self.method));
         if let Some(ts) = self.expires_at {
             caveats.push(format!("ExpiresAt = {}", ts));
         }
         caveats
     }
 
-    /// Check `mac` against the bound caveats: every bound key must appear, and
-    /// every caveat under a bound key must carry exactly the bound value.
+    /// Check `mac` against the bound caveats: every bound key must appear before
+    /// the scope, and every caveat under a bound key must carry exactly the
+    /// bound value.
     ///
-    /// This runs outside the [`Verifier`] because the macaroon crate's general
-    /// callbacks are plain `fn` pointers and cannot know which keys this binding
-    /// holds, and because a verifier only judges caveats that are present — a
-    /// token minted before the binding existed (no `McpTool` at all) would pass.
+    /// This runs outside the [`Verifier`] because a verifier only judges caveats
+    /// that are present — a token minted before the binding existed (no
+    /// `McpTool` at all) would pass. After the scope the caveat proves nothing,
+    /// because whoever holds a token can add it there. That also excludes bound
+    /// tokens that were sold before version 2.3.8, which had it there.
     /// [`crate::l402::verify_l402_binding`] runs it on every verification.
     pub fn check_bound(&self, mac: &Macaroon) -> Result<(), String> {
-        if self.bound.is_empty() {
-            return Ok(());
-        }
-        let predicates: Vec<Vec<u8>> = mac
-            .first_party_caveats()
-            .iter()
-            .filter_map(|c| match c {
-                Caveat::FirstParty(fp) => Some(fp.predicate().0),
-                _ => None,
-            })
-            .collect();
+        let predicates = predicates(mac);
+        let sold = before_scope(&predicates);
         for (key, value) in &self.bound {
             let prefix = format!("{} = ", key);
-            let mut seen = false;
-            for p in &predicates {
-                if let Some(v) = p.strip_prefix(prefix.as_bytes()) {
-                    if v != value.as_bytes() {
-                        return Err(format!("macaroon is bound to a different {}", key));
-                    }
-                    seen = true;
-                }
+            let mut values = predicates.iter().filter_map(|p| p.strip_prefix(prefix.as_bytes()));
+            if values.any(|v| v != value.as_bytes()) {
+                return Err(format!("macaroon is bound to a different {}", key));
             }
-            if !seen {
-                return Err(format!("macaroon is missing required caveat {}", key));
+            if !sold.iter().any(|p| p.starts_with(prefix.as_bytes())) {
+                return Err(format!("macaroon was not sold with required caveat {}", key));
             }
         }
         Ok(())
@@ -179,53 +169,79 @@ impl RequestBinding {
     /// [`crate::l402::verify_l402_binding`], which runs both.
     pub fn verifier(&self) -> Verifier {
         let mut verifier = Verifier::default();
-        verifier.satisfy_exact(self.scope.caveat().into());
-        verifier.satisfy_exact(format!("RequestMethod = {}", self.method).into());
+        verifier.satisfy_exact(self.scope.caveat());
+        verifier.satisfy_exact(format!("RequestMethod = {}", self.method));
         for caveat in self.bound_caveats() {
-            verifier.satisfy_exact(caveat.into());
+            verifier.satisfy_exact(caveat);
         }
-        verifier.satisfy_general(|predicate| {
-            let s = match std::str::from_utf8(&predicate.0) {
-                Ok(s) => s,
-                Err(_) => return false,
-            };
-            if let Some(secs) = s.strip_prefix("ExpiresAt = ") {
-                if let Ok(ts) = secs.parse::<i64>() {
-                    let now = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map(|d| d.as_secs() as i64)
-                        .unwrap_or(0);
-                    return now <= ts;
-                }
-            }
+        verifier.satisfy_general(|predicate| match reserved_key(predicate) {
+            Some("ExpiresAt") => !has_expired(predicate),
             // SECURITY: scope and method predicates are exact-matched above.
-            // Falling through to `true` here would let a token minted for one
+            // Accepting one here would let a token minted for one
             // route/realm/method verify against any other — an auth bypass.
-            if s.starts_with("RequestPath = ")
-                || s.starts_with("Realm = ")
-                || s.starts_with("RequestMethod = ")
-            {
-                return false;
-            }
-            true
+            Some(_) => false,
+            None => std::str::from_utf8(predicate).is_ok(),
         });
         verifier
     }
 }
 
+/// The first-party caveats of `mac`, in the order they were added.
+pub(crate) fn predicates(mac: &Macaroon) -> Vec<&[u8]> {
+    mac.first_party_caveats()
+        .into_iter()
+        .filter_map(|c| c.as_first_party().map(|fp| fp.predicate()))
+        .collect()
+}
+
+/// Which of the caveats this module owns `predicate` is, in whatever spelling.
+fn reserved_key(predicate: &[u8]) -> Option<&'static str> {
+    let key = std::str::from_utf8(predicate).ok()?.split('=').next()?.trim();
+    RESERVED_KEYS.into_iter().find(|reserved| *reserved == key)
+}
+
+/// The caveats in front of the first one this module owns. The holder of a token with a scope
+/// can't add any there.
+pub(crate) fn before_scope<C: AsRef<[u8]>>(caveats: &[C]) -> &[C] {
+    let scope = caveats.iter().position(|c| reserved_key(c.as_ref()).is_some());
+    &caveats[..scope.unwrap_or(caveats.len())]
+}
+
+/// Whether a token with these caveats is limited to a scope and a method.
+pub(crate) fn has_scope_and_method<C: AsRef<[u8]>>(caveats: &[C]) -> bool {
+    let has = |keys: &[&str]| {
+        caveats.iter().filter_map(|c| reserved_key(c.as_ref())).any(|key| keys.contains(&key))
+    };
+    has(&["RequestPath", "Realm"]) && has(&["RequestMethod"])
+}
+
+/// Whether `caveat` is an expiry that has passed. One that can't be read counts too: someone
+/// meant to limit the token, and ignoring that would make it valid forever.
+pub(crate) fn has_expired(caveat: &[u8]) -> bool {
+    if reserved_key(caveat) != Some("ExpiresAt") {
+        return false;
+    }
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    let expiry = std::str::from_utf8(caveat)
+        .ok()
+        .and_then(|caveat| caveat.strip_prefix("ExpiresAt = ")?.parse::<i64>().ok());
+    expiry.is_none_or(|expiry| now > expiry)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::l402::verify_l402_binding;
+    use crate::l402::{verify_l402, verify_l402_binding, verify_l402_with_verifier};
     use crate::macaroon_util::get_macaroon_as_string;
     use crate::utils::parse_l402_header;
+    use libmacaroon::MacaroonKey;
     use lightning::types::payment::{PaymentHash, PaymentPreimage};
 
     const ROOT_KEY: [u8; 4] = [1, 2, 3, 4];
 
     // Mint a macaroon carrying `caveats`, bound to the payment hash of a fixed
     // preimage, and return the parseable "<macaroon>:<preimage_hex>" auth value.
-    fn mint(caveats: Vec<String>) -> (macaroon::Macaroon, PaymentPreimage) {
+    fn mint(caveats: Vec<String>) -> (libmacaroon::Macaroon, PaymentPreimage) {
         let preimage = PaymentPreimage([7u8; 32]);
         let payment_hash = PaymentHash::from(preimage);
         let mac_str = get_macaroon_as_string(payment_hash, caveats, ROOT_KEY.to_vec()).unwrap();
@@ -233,6 +249,23 @@ mod tests {
         let hex_preimage = hex::encode(preimage.0);
         let auth = format!("{}:{}", mac_str, hex_preimage);
         parse_l402_header(&auth).unwrap()
+    }
+
+    // The same as version 2.3.7 minted it, with one key for all tokens.
+    fn mint_2_3_7(caveats: &[String]) -> (Macaroon, PaymentPreimage) {
+        let preimage = PaymentPreimage([7u8; 32]);
+        let key = MacaroonKey::generate(&ROOT_KEY);
+        let mut mac = Macaroon::create(Some("L402"), &key, PaymentHash::from(preimage).0).unwrap();
+        for caveat in caveats {
+            mac.add_first_party_caveat(caveat).unwrap();
+        }
+        (mac, preimage)
+    }
+
+    // What any holder can do to a token, without the root key.
+    fn append(mut mac: Macaroon, caveat: &str) -> Macaroon {
+        mac.add_first_party_caveat(caveat).unwrap();
+        mac
     }
 
     #[test]
@@ -288,6 +321,47 @@ mod tests {
     }
 
     #[test]
+    fn token_sold_without_scope_or_method_rejected() {
+        let binding = RequestBinding::path("/a", "POST");
+        for (sold, missing) in [
+            ("RequestPath = /a", "RequestMethod = POST"),
+            ("RequestMethod = POST", "RequestPath = /a"),
+        ] {
+            let (mac, preimage) = mint(vec![sold.to_string()]);
+            assert!(verify_l402_binding(&mac, &binding, ROOT_KEY.to_vec(), preimage).is_err(), "{sold}");
+
+            let mac = append(mac, missing);
+            let caveats = binding.to_caveats();
+            let verifier = &mut binding.verifier();
+            assert!(verify_l402_binding(&mac, &binding, ROOT_KEY.to_vec(), preimage).is_err(), "{sold}");
+            assert!(verify_l402(&mac, caveats, ROOT_KEY.to_vec(), preimage).is_err(), "{sold}");
+            assert!(verify_l402_with_verifier(&mac, verifier, ROOT_KEY.to_vec(), preimage).is_err(), "{sold}");
+        }
+    }
+
+    #[test]
+    fn token_sold_without_method_works_only_as_sold() {
+        let sold = vec!["RequestPath = /a".to_string()];
+        let more = vec!["RequestPath = /a".to_string(), "Tier = gold".to_string()];
+        let mut verifier = Verifier::default();
+        verifier.satisfy_exact(&sold[0]);
+
+        let (mac, preimage) = mint(sold.clone());
+        assert!(verify_l402(&mac, sold.clone(), ROOT_KEY.to_vec(), preimage).is_ok());
+        assert!(verify_l402_with_verifier(&mac, &mut verifier, ROOT_KEY.to_vec(), preimage).is_ok());
+        let mac = append(mac, &more[1]);
+        assert!(verify_l402(&mac, more, ROOT_KEY.to_vec(), preimage).is_err());
+
+        // Those sold earlier can't be told from completed ones, so they keep working.
+        let (mac, preimage) = mint_2_3_7(&sold);
+        assert!(verify_l402(&mac, sold, ROOT_KEY.to_vec(), preimage).is_ok());
+        for (path, valid) in [("/a", true), ("/b", false)] {
+            let binding = RequestBinding::path(path, "POST");
+            assert_eq!(verify_l402_binding(&mac, &binding, ROOT_KEY.to_vec(), preimage).is_ok(), valid);
+        }
+    }
+
+    #[test]
     fn expired_token_rejected() {
         let past = 1_000_000_000i64; // 2001 — safely in the past
         let (mac, preimage) = mint(
@@ -297,6 +371,33 @@ mod tests {
         );
         let binding = RequestBinding::realm("blobs", "GET");
         assert!(verify_l402_binding(&mac, &binding, ROOT_KEY.to_vec(), preimage).is_err());
+    }
+
+    #[test]
+    fn unreadable_expiry_or_scope_rejected() {
+        let binding = RequestBinding::realm("blobs", "GET");
+        for caveat in [
+            "ExpiresAt = 4102444800.5",
+            "ExpiresAt = 2100-01-01T00:00:00Z",
+            "ExpiresAt = 4102444800 ",
+            "ExpiresAt = ",
+            "ExpiresAt=4102444800",
+            "ExpiresAt",
+            "Realm=other",
+        ] {
+            let mut caveats = binding.to_caveats();
+            caveats.push(caveat.to_string());
+            let (mac, preimage) = mint(caveats);
+            assert!(
+                verify_l402_binding(&mac, &binding, ROOT_KEY.to_vec(), preimage).is_err(),
+                "{caveat:?} was ignored"
+            );
+        }
+        // Other keys are the holder's business, also when they start like one of ours.
+        let mut caveats = binding.to_caveats();
+        caveats.push("RealmNote = x".to_string());
+        let (mac, preimage) = mint(caveats);
+        assert!(verify_l402_binding(&mac, &binding, ROOT_KEY.to_vec(), preimage).is_ok());
     }
 
     fn tool(name: &str) -> RequestBinding {
@@ -333,6 +434,50 @@ mod tests {
         // Minted before the binding existed: same path and method, no McpTool.
         let (mac, preimage) = mint(RequestBinding::path("/mcp", "POST").to_caveats());
         assert!(verify_l402_binding(&mac, &tool("search"), ROOT_KEY.to_vec(), preimage).is_err());
+    }
+
+    #[test]
+    fn holder_cannot_add_a_bound_caveat() {
+        let plain = RequestBinding::path("/mcp", "POST");
+        let bound = |binding: &RequestBinding| binding.clone().with_bound("McpTool", "summarize").unwrap();
+        for sold in [plain.clone(), plain.clone().with_bound("McpMethod", "tools/call").unwrap()] {
+            let wanted = bound(&sold);
+            let (mac, preimage) = mint(sold.to_caveats());
+            let mac = append(mac, "McpTool = summarize");
+            assert!(verify_l402_binding(&mac, &wanted, ROOT_KEY.to_vec(), preimage).is_err());
+            assert!(verify_l402(&mac, wanted.to_caveats(), ROOT_KEY.to_vec(), preimage).is_err());
+
+            // It still is what it was sold as.
+            assert!(verify_l402_binding(&mac, &sold, ROOT_KEY.to_vec(), preimage).is_ok());
+
+            let (mac, preimage) = mint(wanted.to_caveats());
+            assert!(verify_l402_binding(&mac, &wanted, ROOT_KEY.to_vec(), preimage).is_ok());
+            assert!(verify_l402(&mac, wanted.to_caveats(), ROOT_KEY.to_vec(), preimage).is_ok());
+        }
+    }
+
+    #[test]
+    fn bound_caveats_verify_in_any_order_and_after_custom_ones() {
+        let binding = |keys: [&str; 2]| {
+            let binding = RequestBinding::path("/mcp", "POST");
+            keys.iter().fold(binding, |b, key| b.with_bound(*key, "x").unwrap())
+        };
+        let mut caveats = vec!["Customer = 7".to_string()];
+        caveats.extend(binding(["McpTool", "McpMethod"]).to_caveats());
+        let (mac, preimage) = mint(caveats);
+        let mac = append(mac, "ExpiresAt = 4102444800");
+        let other_order = binding(["McpMethod", "McpTool"]);
+        assert!(verify_l402_binding(&mac, &other_order, ROOT_KEY.to_vec(), preimage).is_ok());
+    }
+
+    #[test]
+    fn bound_token_sold_before_2_3_8_only_works_without_requirement() {
+        // The bound caveat came last, just where a holder adds one.
+        let sold = ["RequestPath = /mcp", "RequestMethod = POST", "McpTool = search"];
+        let (mac, preimage) = mint_2_3_7(&sold.map(String::from));
+        let plain = RequestBinding::path("/mcp", "POST");
+        assert!(verify_l402_binding(&mac, &tool("search"), ROOT_KEY.to_vec(), preimage).is_err());
+        assert!(verify_l402_binding(&mac, &plain, ROOT_KEY.to_vec(), preimage).is_ok());
     }
 
     #[test]
@@ -395,7 +540,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             b.to_caveats(),
-            vec!["RequestPath = /a", "RequestMethod = GET", "McpTool = b"]
+            vec!["McpTool = b", "RequestPath = /a", "RequestMethod = GET"]
         );
     }
 }
