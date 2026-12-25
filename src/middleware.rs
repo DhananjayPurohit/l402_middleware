@@ -12,7 +12,7 @@ use tokio::sync::Mutex;
 use crate::utils;
 use crate::l402;
 use crate::lnclient;
-use crate::macaroon_util::get_macaroon_as_string;
+use crate::macaroon_util::{get_macaroon_as_string, signing_key};
 
 type AmountFunc = Arc<dyn Fn(&Request<'_>) -> Pin<Box<dyn Future<Output = i64> + Send>> + Send + Sync>;
 
@@ -31,6 +31,9 @@ impl L402Middleware {
         amount_func: AmountFunc,
         caveat_func: CaveatFunc,
     ) -> Result<L402Middleware, Box<dyn Error + Send + Sync>> {
+        // Fail now rather than on the first request
+        signing_key(&ln_client_config.root_key)?;
+
         // Initialize the LNClient using the configuration
         let ln_client = lnclient::LNClientConn::init(&ln_client_config).await?;
     
@@ -200,5 +203,36 @@ impl Fairing for L402Middleware {
         if let Some(header_value) = &l402_info.auth_header {
             response.set_header(Header::new(l402::L402_AUTHENTICATE_HEADER_NAME, header_value));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cln::CLNOptions;
+
+    #[tokio::test]
+    async fn blank_root_key_fails_at_startup() {
+        // This client only connects once it is used.
+        let config = |root_key: &[u8]| lnclient::LNClientConfig {
+            ln_client_type: "CLN".to_string(),
+            lnd_config: None,
+            lnurl_config: None,
+            nwc_config: None,
+            cln_config: Some(CLNOptions { lightning_dir: "/nonexistent".to_string() }),
+            bolt12_config: None,
+            eclair_config: None,
+            root_key: root_key.to_vec(),
+        };
+        let start = |root_key| {
+            L402Middleware::new_l402_middleware(
+                config(root_key),
+                Arc::new(|_| Box::pin(async { 1000 })),
+                Arc::new(|_| Vec::new()),
+            )
+        };
+        assert!(start(b"secret").await.is_ok());
+        let error = start(b"").await.err().expect("refused").to_string();
+        assert!(error.contains("root key"), "{error}");
     }
 }

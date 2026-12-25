@@ -2,12 +2,25 @@ use libmacaroon::{Format, Macaroon, MacaroonKey};
 use lightning::types::payment::{PaymentHash};
 use crate::l402;
 
+/// The key that tokens are signed with. Everyone knows the one for a blank root key, so that
+/// is refused.
+pub(crate) fn signing_key(root_key: &[u8]) -> Result<MacaroonKey, String> {
+    if root_key.trim_ascii().is_empty() {
+        return Err("The root key is blank. Set it to a secret, e.g. from `openssl rand -hex 32`".to_string());
+    }
+    Ok(MacaroonKey::generate(root_key))
+}
+
+/// Mint a token for `payment_hash`, signed with `root_key`.
+///
+/// Whoever knows or guesses the root key can make tokens without paying, so use at least 32
+/// random bytes. A blank one is an error.
 pub fn get_macaroon_as_string(
     payment_hash: PaymentHash,
     caveats: Vec<String>,
     root_key: Vec<u8>,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    let key = MacaroonKey::generate(&root_key);
+    let key = signing_key(&root_key)?;
 
     let mut mac = Macaroon::create(Some(l402::L402_HEADER), &key, payment_hash.0)?;
 
@@ -26,8 +39,9 @@ pub fn get_macaroon_as_string(
 mod tests {
     use super::get_macaroon_as_string;
     use crate::caveats::RequestBinding;
-    use crate::l402::verify_l402_binding;
+    use crate::l402::{verify_l402, verify_l402_binding, verify_l402_with_verifier};
     use crate::utils::parse_l402_header;
+    use libmacaroon::{Macaroon, MacaroonKey};
     use lightning::types::payment::{PaymentHash, PaymentPreimage};
 
     // Tokens minted by macaroon 0.3.0, which the macaroon spec also yields (V1,
@@ -51,6 +65,28 @@ mod tests {
                 "MDAxMmxvY2F0aW9uIEw0MDIKMDAzMGlkZW50aWZpZXIgAtRJox-7JnyPNS6ZaKeePl_JXBu-qlAv1kVOveWkvtwKMDAxNGNpZCBSZWFsbSA9IGFwaQowMDFkY2lkIFJlcXVlc3RNZXRob2QgPSBQT1NUCjAwMTljaWQgTWNwVG9vbCA9IHNlYXJjaAowMDFmY2lkIEV4cGlyZXNBdCA9IDQxMDI0NDQ4MDAKMDAyZnNpZ25hdHVyZSDAbqK7Nde2qH186okJ8-PVf3TIjbO8abL9unrqOzkB1wo=",
             ),
         ]
+    }
+
+    #[test]
+    fn blank_root_key_is_refused() {
+        let preimage = PaymentPreimage([7; 32]);
+        let payment_hash = PaymentHash::from(preimage);
+        let binding = RequestBinding::path("/a", "GET");
+        for blank in ["", " ", "\r\n"] {
+            let blank = blank.as_bytes().to_vec();
+            assert!(get_macaroon_as_string(payment_hash, binding.to_caveats(), blank.clone()).is_err());
+
+            // Anyone can make this one.
+            let mut forged =
+                Macaroon::create(Some("L402"), &MacaroonKey::generate(&blank), payment_hash.0).unwrap();
+            for caveat in binding.to_caveats() {
+                forged.add_first_party_caveat(caveat).unwrap();
+            }
+            let verifier = &mut binding.verifier();
+            assert!(verify_l402(&forged, binding.to_caveats(), blank.clone(), preimage).is_err());
+            assert!(verify_l402_binding(&forged, &binding, blank.clone(), preimage).is_err());
+            assert!(verify_l402_with_verifier(&forged, verifier, blank, preimage).is_err());
+        }
     }
 
     #[test]

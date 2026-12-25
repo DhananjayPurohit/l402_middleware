@@ -1,5 +1,5 @@
 use lightning::types::payment::{PaymentHash, PaymentPreimage};
-use libmacaroon::{Macaroon, MacaroonKey, Verifier};
+use libmacaroon::{Macaroon, Verifier};
 #[cfg(feature = "rocket")]
 use rocket::{request, Request};
 use hex;
@@ -7,6 +7,7 @@ use hex;
 #[cfg(feature = "rocket")]
 use crate::l402;
 use crate::caveats::RequestBinding;
+use crate::macaroon_util::signing_key;
 
 pub const L402_TYPE_FREE: &str = "FREE";
 pub const L402_TYPE_PAYMENT_REQUIRED: &str = "PAYMENT REQUIRED";
@@ -94,7 +95,7 @@ pub fn verify_l402(
         }
     }
 
-    let mac_key = MacaroonKey::generate(&root_key);
+    let mac_key = signing_key(&root_key)?;
     let mut verifier = Verifier::default();
     
     for caveat in caveats {
@@ -240,7 +241,7 @@ pub fn verify_l402_with_verifier(
     root_key: Vec<u8>,
     preimage: PaymentPreimage,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mac_key = MacaroonKey::generate(&root_key);
+    let mac_key = signing_key(&root_key)?;
     
     match verifier.verify(mac, &mac_key, &[]) {
         Ok(_) => {

@@ -117,6 +117,8 @@ l402_middleware = { version = "2.3.8", default-features = false }
 
 Ensure that you create a `.env` file based on the provided `.env_example` and configure all the necessary environment variables.
 
+`ROOT_KEY` signs every token, so whoever knows or guesses it can make tokens without paying. Set it to at least 32 random bytes, e.g. from `openssl rand -hex 32`. A blank one is refused. Changing it invalidates every token sold so far.
+
 ## Example
 ```rust
 #[macro_use] extern crate rocket;
