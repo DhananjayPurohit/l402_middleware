@@ -591,7 +591,8 @@ impl lnclient::LNClient for LNDWrapper {
         Box::pin(async move {
             match connection {
                 LNDConnectionType::Traditional(client_arc) => {
-                    let mut client = client_arc.lock().await;
+                    // Clones share the connection, which carries many calls at once.
+                    let mut client = client_arc.lock().await.clone();
                     client.add_invoice(Request::new(invoice)).await
                         .map(|r| r.into_inner())
                         .map_err(|e| -> Box<dyn Error + Send + Sync> { Box::new(e) })
@@ -612,7 +613,8 @@ impl lnclient::LNClient for LNDWrapper {
         Box::pin(async move {
             match connection {
                 LNDConnectionType::Traditional(client_arc) => {
-                    let mut client = client_arc.lock().await;
+                    // Clones share the connection, which carries many calls at once.
+                    let mut client = client_arc.lock().await.clone();
                     let request = lnrpc::PaymentHash {
                         r_hash: payment_hash,
                         ..Default::default()
@@ -865,5 +867,27 @@ mod tls_tests {
         std::fs::remove_file(&ca_file).unwrap();
         let error = result.unwrap_err().to_string();
         assert!(error.contains("node certificate refused: IP address mismatch"), "{error}");
+    }
+}
+
+#[cfg(test)]
+mod direct_tests {
+    use super::*;
+    use crate::lnclient::LNClient;
+
+    #[tokio::test]
+    async fn pending_calls_leave_the_client_to_others() {
+        // Connecting works, but nobody answers.
+        let node = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", node.local_addr().unwrap());
+        let channel = Endpoint::from_shared(url).unwrap().connect_lazy();
+        let client = Arc::new(Mutex::new(make_lightning_client(channel, String::new()).unwrap()));
+        let lnd = LNDWrapper { connection: LNDConnectionType::Traditional(Arc::clone(&client)) };
+
+        let invoice = tokio::spawn(lnd.add_invoice(Default::default()));
+        let lookup = tokio::spawn(lnd.lookup_invoice(vec![0; 32]));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!invoice.is_finished() && !lookup.is_finished());
+        assert!(client.try_lock().is_ok(), "everyone else waits for these calls");
     }
 }

@@ -68,7 +68,8 @@ impl lnclient::LNClient for NWCWrapper {
     > {
         let client = Arc::clone(&self.client);
         Box::pin(async move {
-            let client = client.lock().await;
+            // Clones share the relay connection, and match replies to their requests.
+            let client = client.lock().await.clone();
 
             let params = MakeInvoiceRequest {
                 amount: u64::try_from(invoice.value_msat)?,
@@ -124,7 +125,8 @@ impl lnclient::LNClient for NWCWrapper {
     > {
         let client = Arc::clone(&self.client);
         Box::pin(async move {
-            let client = client.lock().await;
+            // Clones share the relay connection, and match replies to their requests.
+            let client = client.lock().await.clone();
 
             let request = LookupInvoiceRequest {
                 payment_hash: Some(hex::encode(&payment_hash)),
@@ -154,6 +156,27 @@ impl lnclient::LNClient for NWCWrapper {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn pending_calls_leave_the_client_to_others() {
+        use crate::lnclient::LNClient;
+
+        // Connecting works, but nobody answers.
+        let relay = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let uri = format!(
+            "nostr+walletconnect://b889ff5b1513b641e2a139f661a661364979c5beee91842f8f0ef42ab558e9d4?relay=ws://{}&secret={}",
+            relay.local_addr().unwrap(),
+            "11".repeat(32)
+        );
+        let client = NostrWalletConnect::new(NostrWalletConnectUri::parse(&uri).unwrap());
+        let nwc = NWCWrapper { client: Arc::new(Mutex::new(client)) };
+
+        let invoice = tokio::spawn(nwc.add_invoice(Default::default()));
+        let lookup = tokio::spawn(nwc.lookup_invoice(vec![0; 32]));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!invoice.is_finished() && !lookup.is_finished());
+        assert!(nwc.client.try_lock().is_ok(), "everyone else waits for these calls");
+    }
 
     #[test]
     fn state_decides_whether_an_invoice_is_paid() {

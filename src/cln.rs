@@ -1,5 +1,5 @@
 use std::{error::Error, sync::Arc, path::Path};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 use std::fmt::Debug;
 use std::future::Future;
 use std::pin::Pin;
@@ -18,10 +18,15 @@ pub struct CLNOptions {
     pub lightning_dir: String,
 }
 
+/// Calls to lightningd at a time. A few slow ones don't hold up the others then,
+/// and a flood of requests doesn't use up its file descriptors.
+const MAX_CALLS: usize = 16;
+
 /// A connection to lightningd's RPC socket: opened when a call needs one and
 /// kept for the next.
 pub(crate) struct ClnConnection {
     kept: Mutex<Option<ClnRpc>>,
+    calls: Semaphore,
     lightning_dir: String,
 }
 
@@ -29,21 +34,24 @@ impl ClnConnection {
     pub(crate) fn new(lightning_dir: String) -> Arc<Self> {
         Arc::new(Self {
             kept: Mutex::new(None),
+            calls: Semaphore::new(MAX_CALLS),
             lightning_dir,
         })
     }
 
     /// `cln-rpc` takes the next message on the socket as its reply, whichever
-    /// call that answers. So the connection is only kept by a call that got its
-    /// reply: after one that failed or was cut short, the next caller would be
-    /// handed the invoice meant for the last.
+    /// call that answers. So a call takes the connection, or opens another if it
+    /// is taken, and only gives it back once it got its reply: after one that
+    /// failed or was cut short, the next caller would be handed the invoice
+    /// meant for the last.
     pub(crate) async fn call<R>(&self, request: &R) -> Result<R::Response, Box<dyn Error + Send + Sync>>
     where
         R: TypedRequest + Serialize + Debug,
         R::Response: DeserializeOwned + Debug,
     {
-        let mut kept = self.kept.lock().await;
-        let mut rpc = match kept.take() {
+        let _call = self.calls.acquire().await?;
+        let kept = self.kept.lock().await.take();
+        let mut rpc = match kept {
             Some(rpc) => rpc,
             None => ClnRpc::new(Path::new(&self.lightning_dir))
                 .await
@@ -53,7 +61,7 @@ impl ClnConnection {
             .call_typed(request)
             .await
             .map_err(|e| format!("CLN {} error: {}", request.method(), e))?;
-        *kept = Some(rpc);
+        *self.kept.lock().await = Some(rpc);
         Ok(response)
     }
 }
@@ -157,38 +165,42 @@ mod tests {
     use std::os::unix::net::UnixListener;
     use std::time::Duration;
 
-    /// A lightningd that is slow with its first reply. The invoice it returns is
+    /// A lightningd that is slow if asked for 1000 msat. The invoice it returns is
     /// the price it was asked for.
     fn slow_lightningd(rpc_file: &Path) {
         let listener = UnixListener::bind(rpc_file).unwrap();
         std::thread::spawn(move || {
-            let mut pause = Duration::from_millis(300);
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
-                let requests = BufReader::new(stream.try_clone().unwrap()).lines();
-                // A blank line ends each message.
-                for request in requests.map_while(Result::ok).filter(|l| !l.is_empty()) {
-                    let request: serde_json::Value = serde_json::from_str(&request).unwrap();
-                    std::thread::sleep(std::mem::take(&mut pause));
-                    let reply = serde_json::json!({
-                        "jsonrpc": "2.0",
-                        "id": request["id"],
-                        "result": {
-                            "bolt11": request["params"]["amount_msat"].to_string(),
-                            "expires_at": 0,
-                            "payment_hash": "00".repeat(32),
-                            "payment_secret": "00".repeat(32),
-                        },
-                    });
-                    // Its caller may be gone.
-                    let _ = write!(stream, "{reply}\n\n");
-                }
+                std::thread::spawn(move || {
+                    let requests = BufReader::new(stream.try_clone().unwrap()).lines();
+                    // A blank line ends each message.
+                    for request in requests.map_while(Result::ok).filter(|l| !l.is_empty()) {
+                        let request: serde_json::Value = serde_json::from_str(&request).unwrap();
+                        let price = request["params"]["amount_msat"].to_string();
+                        if price.contains("1000") {
+                            std::thread::sleep(Duration::from_millis(300));
+                        }
+                        let reply = serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": request["id"],
+                            "result": {
+                                "bolt11": price,
+                                "expires_at": 0,
+                                "payment_hash": "00".repeat(32),
+                                "payment_secret": "00".repeat(32),
+                            },
+                        });
+                        // Its caller may be gone.
+                        let _ = write!(stream, "{reply}\n\n");
+                    }
+                });
             }
         });
     }
 
     #[test]
-    fn a_call_cut_short_leaves_no_reply_for_the_next() {
+    fn a_slow_or_cut_short_call_does_not_affect_the_next() {
         let rpc_file = std::env::temp_dir().join(format!("l402-cln-{}", std::process::id()));
         slow_lightningd(&rpc_file);
         let config = lnclient::LNClientConfig {
@@ -228,6 +240,18 @@ mod tests {
                     reply.payment_request
                 );
             }
+
+            let slow = async {
+                let reply = invoice(1000).await.unwrap();
+                (reply.payment_request, std::time::Instant::now())
+            };
+            let fast = async {
+                let reply = invoice(2000).await.unwrap();
+                (reply.payment_request, std::time::Instant::now())
+            };
+            let ((slow, slow_done), (fast, fast_done)) = tokio::join!(slow, fast);
+            assert!(slow.contains("1000") && fast.contains("2000"), "{slow} {fast}");
+            assert!(fast_done < slow_done, "the second call waited for the first");
         });
         std::fs::remove_file(rpc_file).unwrap();
     }
