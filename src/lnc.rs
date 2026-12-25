@@ -401,6 +401,62 @@ pub fn parse_pairing_phrase_from_entropy(entropy_hex: &str) -> Result<LNCPairing
     })
 }
 
+/// How many times lightning-node-connect uses a transport key before replacing it.
+const KEY_ROTATION_INTERVAL: u64 = 1000;
+
+/// One direction of the encrypted transport after the handshake.
+///
+/// Both ends count how often a key was used and replace it at the same moment, with
+/// `(salt, key) = HKDF(salt, key)` as in BOLT #8. Nonces are implicit, so a frame that
+/// was sealed with the wrong key or nonce can't be read by the other end.
+#[derive(Clone)]
+struct TransportCipher {
+    salt: [u8; 32],
+    key: [u8; 32],
+    nonce: u64,
+}
+
+impl TransportCipher {
+    fn new(salt: [u8; 32], key: [u8; 32]) -> Self {
+        Self { salt, key, nonce: 0 }
+    }
+
+    fn seal(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, chacha20poly1305::Error> {
+        let sealed = self.cipher().encrypt(&self.nonce_bytes(), plaintext)?;
+        self.advance();
+        Ok(sealed)
+    }
+
+    fn open(&mut self, sealed: &[u8]) -> Result<Vec<u8>, chacha20poly1305::Error> {
+        let plaintext = self.cipher().decrypt(&self.nonce_bytes(), sealed)?;
+        self.advance();
+        Ok(plaintext)
+    }
+
+    fn cipher(&self) -> ChaCha20Poly1305 {
+        ChaCha20Poly1305::new(&self.key.into())
+    }
+
+    fn nonce_bytes(&self) -> Nonce {
+        let mut nonce = Nonce::default();
+        nonce[4..].copy_from_slice(&self.nonce.to_le_bytes());
+        nonce
+    }
+
+    fn advance(&mut self) {
+        self.nonce += 1;
+        if self.nonce == KEY_ROTATION_INTERVAL {
+            let mut okm = [0u8; 64];
+            Hkdf::<Sha256>::new(Some(&self.salt), &self.key)
+                .expand(&[], &mut okm)
+                .expect("64 bytes is a valid HKDF output length");
+            self.salt.copy_from_slice(&okm[..32]);
+            self.key.copy_from_slice(&okm[32..]);
+            self.nonce = 0;
+        }
+    }
+}
+
 /// Represents an LNC mailbox connection
 pub struct LNCMailbox {
     passphrase_entropy: Vec<u8>,
@@ -412,19 +468,11 @@ pub struct LNCMailbox {
     mailbox_server: String,
     
     // Separate ciphers for sending and receiving (Noise protocol requirement)
-    send_cipher: Option<ChaCha20Poly1305>,
-    recv_cipher: Option<ChaCha20Poly1305>,
-    
-    // Store keys separately so we can recreate ciphers on clone
-    send_key: Option<[u8; 32]>,
-    recv_key: Option<[u8; 32]>,
+    send_cipher: Option<TransportCipher>,
+    recv_cipher: Option<TransportCipher>,
     
     /// Authentication data received from server in Act 2 (to be sent as gRPC metadata)
     pub auth_data: Option<String>,
-    
-    // Implicit nonces (counters), not sent on wire
-    send_nonce: u64,
-    recv_nonce: u64,
     
     connection: Option<Arc<Mutex<MailboxConnection>>>,
 }
@@ -452,10 +500,6 @@ impl LNCMailbox {
             mailbox_server: server,
             send_cipher: None,
             recv_cipher: None,
-            send_key: None,
-            recv_key: None,
-            send_nonce: 0,
-            recv_nonce: 0,
             auth_data: None,
             connection: None,
         })
@@ -468,7 +512,7 @@ impl LNCMailbox {
     pub fn encrypt(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, Box<dyn Error + Send + Sync>> {
         eprintln!("🔒 Encrypting {} bytes to send", plaintext.len());
         
-        let cipher = self.send_cipher.as_ref()
+        let cipher = self.send_cipher.as_mut()
             .ok_or("Send cipher not initialized. Complete the Noise handshake before encrypting.")?;
         
         if plaintext.len() > 65535 {
@@ -479,23 +523,13 @@ impl LNCMailbox {
         let length = plaintext.len() as u16;
         let length_bytes = length.to_be_bytes();
         
-        let mut nonce_bytes = [0u8; 12];
-        nonce_bytes[4..12].copy_from_slice(&self.send_nonce.to_le_bytes());
-        let nonce = Nonce::from_slice(&nonce_bytes);
-        self.send_nonce = self.send_nonce.checked_add(1).ok_or("Send nonce overflow")?;
-        
-        let encrypted_header = cipher.encrypt(nonce, &length_bytes[..])
+        let encrypted_header = cipher.seal(&length_bytes)
             .map_err(|e| format!("Failed to encrypt length header: {}", e))?;
         
         eprintln!("   📏 Encrypted length header: {} bytes -> {} bytes", length_bytes.len(), encrypted_header.len());
         
         // Step 2: Encrypt the message body
-        let mut nonce_bytes = [0u8; 12];
-        nonce_bytes[4..12].copy_from_slice(&self.send_nonce.to_le_bytes());
-        let nonce = Nonce::from_slice(&nonce_bytes);
-        self.send_nonce = self.send_nonce.checked_add(1).ok_or("Send nonce overflow")?;
-        
-        let encrypted_body = cipher.encrypt(nonce, plaintext)
+        let encrypted_body = cipher.seal(plaintext)
             .map_err(|e| format!("Failed to encrypt body: {}", e))?;
         
         eprintln!("   📦 Encrypted body: {} bytes -> {} bytes", plaintext.len(), encrypted_body.len());
@@ -512,8 +546,11 @@ impl LNCMailbox {
     /// Implements the Noise Machine's length-prefixed framing:
     /// 1. Decrypt 18-byte length header -> 2 bytes length
     /// 2. Decrypt (length + 16) bytes body -> length bytes plaintext
+    ///
+    /// The cipher only moves on once a whole frame was read, so after an "Incomplete
+    /// message" error the same frame can be tried again when more of it has arrived.
     pub fn decrypt(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>, Box<dyn Error + Send + Sync>> {
-        let cipher = self.recv_cipher.as_ref()
+        let mut cipher = self.recv_cipher.clone()
             .ok_or("Recv cipher not initialized")?;
         
         // Minimum size: 18 bytes (encrypted header with MAC)
@@ -524,12 +561,7 @@ impl LNCMailbox {
         // Step 1: Decrypt the length header (first 18 bytes: 2 bytes + 16-byte MAC)
         let encrypted_header = &ciphertext[0..18];
         
-        let mut nonce_bytes = [0u8; 12];
-        nonce_bytes[4..12].copy_from_slice(&self.recv_nonce.to_le_bytes());
-        let nonce = Nonce::from_slice(&nonce_bytes);
-        self.recv_nonce = self.recv_nonce.checked_add(1).ok_or("Recv nonce overflow")?;
-        
-        let length_bytes = cipher.decrypt(nonce, encrypted_header)
+        let length_bytes = cipher.open(encrypted_header)
             .map_err(|e| format!("Failed to decrypt length header: {}", e))?;
         
         if length_bytes.len() != 2 {
@@ -550,13 +582,9 @@ impl LNCMailbox {
         
         let encrypted_body = &ciphertext[18..18 + expected_body_len];
         
-        let mut nonce_bytes = [0u8; 12];
-        nonce_bytes[4..12].copy_from_slice(&self.recv_nonce.to_le_bytes());
-        let nonce = Nonce::from_slice(&nonce_bytes);
-        self.recv_nonce = self.recv_nonce.checked_add(1).ok_or("Recv nonce overflow")?;
-        
-        let plaintext = cipher.decrypt(nonce, encrypted_body)
+        let plaintext = cipher.open(encrypted_body)
             .map_err(|e| format!("Failed to decrypt body: {}", e))?;
+        self.recv_cipher = Some(cipher);
         
         eprintln!("🔓 Decrypted {} bytes from server", plaintext.len());
         
@@ -2109,23 +2137,14 @@ impl LNCMailbox {
         let remote_pub = state.remote_static();
         
         // Split handshake and initialize cipher
+        let chaining_key = state.chaining_key;
         let (send_key, recv_key) = state.split()?;
         
-        // Initialize the ciphers with the respective keys
-        let send_cipher = ChaCha20Poly1305::new(&send_key.into());
-        let recv_cipher = ChaCha20Poly1305::new(&recv_key.into());
-        
-        self.send_cipher = Some(send_cipher);
-        self.recv_cipher = Some(recv_cipher);
-        
-        // Store keys so we can recreate ciphers on clone
-        self.send_key = Some(send_key);
-        self.recv_key = Some(recv_key);
+        // Initialize the ciphers with the respective keys. The first rotation is salted
+        // with the chaining key.
+        self.send_cipher = Some(TransportCipher::new(chaining_key, send_key));
+        self.recv_cipher = Some(TransportCipher::new(chaining_key, recv_key));
         self.shared_secret = Some(send_key); // Keep for compatibility
-        
-        // Reset nonces
-        self.send_nonce = 0;
-        self.recv_nonce = 0;
         
         // Store remote public key
         if let Some(remote_pub) = remote_pub {
@@ -2185,13 +2204,8 @@ impl Clone for LNCMailbox {
             remote_public: self.remote_public,
             shared_secret: self.shared_secret,
             mailbox_server: self.mailbox_server.clone(),
-            // Recreate ciphers from stored keys
-            send_cipher: self.send_key.map(|key| ChaCha20Poly1305::new(&key.into())),
-            recv_cipher: self.recv_key.map(|key| ChaCha20Poly1305::new(&key.into())),
-            send_key: self.send_key,
-            recv_key: self.recv_key,
-            send_nonce: self.send_nonce,
-            recv_nonce: self.recv_nonce,
+            send_cipher: self.send_cipher.clone(),
+            recv_cipher: self.recv_cipher.clone(),
             auth_data: self.auth_data.clone(),
             connection: None,
         }
@@ -2425,9 +2439,7 @@ impl tokio::io::AsyncRead for MailboxConnection {
                     let encrypted_data = enc_buf.clone();
                     let enc_buf_len_before = enc_buf.len();
                     
-                    // Save the current nonces before attempting decryption
                     let mut mailbox_guard = mailbox.lock().await;
-                    let recv_nonce_before = mailbox_guard.recv_nonce;
                     
                     match mailbox_guard.decrypt(&encrypted_data) {
                         Ok(decrypted) => {
@@ -2461,17 +2473,12 @@ impl tokio::io::AsyncRead for MailboxConnection {
                             // Incomplete frame - need more data
                             if e.to_string().contains("Incomplete message") {
                                 eprintln!("   ⏳ Incomplete frame, waiting for more data");
-                                
-                                // CRITICAL: Restore the nonce since we didn't successfully complete the operation
-                                mailbox_guard.recv_nonce = recv_nonce_before;
-                                eprintln!("   🔄 Restored recv_nonce to {} (was incremented during failed attempt)", recv_nonce_before);
-                                
                                 break;
                             } else {
                                 // Real decryption error - could be connection closing or corrupted data
                                 eprintln!("   ❌ Decryption error: {}", e);
                                 eprintln!("   📊 Encrypted buffer: {} bytes", enc_buf.len());
-                                eprintln!("   🔢 Buffer length: {}, Nonce before: {}, Nonce after: {}", enc_buf_len_before, recv_nonce_before, mailbox_guard.recv_nonce);
+                                eprintln!("   🔢 Buffer length: {}", enc_buf_len_before);
                                 
                                 // Check if this might be a connection close or error message
                                 // If buffer is very small (< 18 bytes), it's not a valid Noise frame
@@ -2926,6 +2933,39 @@ mod tests {
             } else {
                 assert!(message.is_err(), "accepted a message of {size} bytes");
             }
+        }
+    }
+
+    // "transport-message" test from BOLT #8 Appendix A. lightning-node-connect frames and
+    // rotates the same way, so these cover both. Messages 500 and 1000 are the first ones
+    // after each key was used 1000 times (twice per message).
+    #[test]
+    fn transport_matches_bolt8_vectors_across_key_rotations() {
+        let bytes32 = |hex: &str| <[u8; 32]>::try_from(hex::decode(hex).unwrap()).unwrap();
+        let ck = bytes32("919219dbb2920afa8db80f9a51787a840bcf111ed8d588caf9ab4be716e42b01");
+        let sk = bytes32("969ab31b4d288cedf6218839b27a3e2140827047f2c0f01bf5c04435d43511a9");
+        let vectors = [
+            (0, "cf2b30ddf0cf3f80e7c35a6e6730b59fe802473180f396d88a8fb0db8cbcf25d2f214cf9ea1d95"),
+            (1, "72887022101f0b6753e0c7de21657d35a4cb2a1f5cde2650528bbc8f837d0f0d7ad833b1a256a1"),
+            (500, "178cb9d7387190fa34db9c2d50027d21793c9bc2d40b1e14dcf30ebeeeb220f48364f7a4c68bf8"),
+            (501, "1b186c57d44eb6de4c057c49940d79bb838a145cb528d6e8fd26dbe50a60ca2c104b56b60e45bd"),
+            (1000, "4a2f3cc3b5e78ddb83dcb426d9863d9d9a723b0337c89dd0b005d89f8d3c05c52b76b29b740f09"),
+            (1001, "2ecd8c8a5629d0d02ab457a0fdd0f7b90a192cd46be5ecb6ca570bfc5e268338b1a16cf4ef2d36"),
+        ];
+
+        let mut node = test_mailbox(String::new());
+        node.send_cipher = Some(TransportCipher::new(ck, sk));
+        let mut client = test_mailbox(String::new());
+        client.recv_cipher = Some(TransportCipher::new(ck, sk));
+        for i in 0..=1001 {
+            let frame = node.encrypt(b"hello").unwrap();
+            if let Some((_, expected)) = vectors.iter().find(|(message, _)| *message == i) {
+                assert_eq!(hex::encode(&frame), *expected, "message {i}");
+            }
+            // A frame can arrive in pieces, also right before a rotation.
+            let error = client.decrypt(&frame[..20]).unwrap_err().to_string();
+            assert!(error.contains("Incomplete message"), "{error}");
+            assert_eq!(client.decrypt(&frame).unwrap(), b"hello", "message {i}");
         }
     }
 }
