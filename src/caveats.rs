@@ -185,28 +185,31 @@ impl RequestBinding {
                 Ok(s) => s,
                 Err(_) => return false,
             };
-            if let Some(secs) = s.strip_prefix("ExpiresAt = ") {
-                if let Ok(ts) = secs.parse::<i64>() {
-                    let now = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map(|d| d.as_secs() as i64)
-                        .unwrap_or(0);
-                    return now <= ts;
-                }
+            if let Some(expiry) = s.strip_prefix(EXPIRY_PREFIX) {
+                return is_in_future(expiry);
             }
             // SECURITY: scope and method predicates are exact-matched above.
             // Falling through to `true` here would let a token minted for one
             // route/realm/method verify against any other — an auth bypass.
-            if s.starts_with("RequestPath = ")
-                || s.starts_with("Realm = ")
-                || s.starts_with("RequestMethod = ")
-            {
-                return false;
-            }
-            true
+            // The same goes for an expiry that is spelled in another way.
+            !RESERVED_KEYS.contains(&caveat_key(s))
         });
         verifier
     }
+}
+
+/// The key of a `Key = value` caveat, or the whole caveat if it has no value.
+fn caveat_key(caveat: &str) -> &str {
+    caveat.split('=').next().unwrap_or_default().trim()
+}
+
+pub(crate) const EXPIRY_PREFIX: &str = "ExpiresAt = ";
+
+/// Whether an `ExpiresAt` value lies in the future. One that can't be read doesn't: someone
+/// meant to limit the token, and ignoring that would make it valid forever.
+pub(crate) fn is_in_future(expiry: &str) -> bool {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    expiry.parse::<i64>().is_ok_and(|expiry| now <= expiry)
 }
 
 #[cfg(test)]
@@ -293,6 +296,33 @@ mod tests {
         );
         let binding = RequestBinding::realm("blobs", "GET");
         assert!(verify_l402_binding(&mac, &binding, ROOT_KEY.to_vec(), preimage).is_err());
+    }
+
+    #[test]
+    fn unreadable_expiry_or_scope_rejected() {
+        let binding = RequestBinding::realm("blobs", "GET");
+        for caveat in [
+            "ExpiresAt = 4102444800.5",
+            "ExpiresAt = 2100-01-01T00:00:00Z",
+            "ExpiresAt = 4102444800 ",
+            "ExpiresAt = ",
+            "ExpiresAt=4102444800",
+            "ExpiresAt",
+            "Realm=other",
+        ] {
+            let mut caveats = binding.to_caveats();
+            caveats.push(caveat.to_string());
+            let (mac, preimage) = mint(caveats);
+            assert!(
+                verify_l402_binding(&mac, &binding, ROOT_KEY.to_vec(), preimage).is_err(),
+                "{caveat:?} was ignored"
+            );
+        }
+        // Other keys are the holder's business, also when they start like one of ours.
+        let mut caveats = binding.to_caveats();
+        caveats.push("RealmNote = x".to_string());
+        let (mac, preimage) = mint(caveats);
+        assert!(verify_l402_binding(&mac, &binding, ROOT_KEY.to_vec(), preimage).is_ok());
     }
 
     fn tool(name: &str) -> RequestBinding {
