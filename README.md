@@ -127,6 +127,37 @@ Ensure that you create a `.env` file based on the provided `.env_example` and co
 
 `ROOT_KEY` signs every token, so whoever knows or guesses it can make tokens without paying. Set it to at least 32 random bytes, e.g. from `openssl rand -hex 32`. A blank one is refused. Changing it invalidates every token sold so far.
 
+### Upgrading from 2.3.7: `libmacaroon` replaces `macaroon`
+
+`macaroon` 0.3 depends on `sodiumoxide`, which is no longer maintained, so 2.3.8
+uses `libmacaroon` 0.4. The `Macaroon` and `Verifier` types come from there in:
+
+- `utils::parse_l402_header` and `utils::get_macaroon_from_string`
+- `l402::verify_l402`, `l402::verify_l402_binding` and
+  `l402::verify_l402_with_verifier`
+- `RequestBinding::verifier` and `RequestBinding::check_bound`
+
+Code that only passes these values on compiles as before. If your project uses
+the `macaroon` crate itself, replace it:
+```toml
+[dependencies]
+l402_middleware = "2.3.8"
+libmacaroon = { version = "0.4", default-features = false } # instead of macaroon = "0.3"
+```
+
+Then rename `macaroon::` to `libmacaroon::` in your code and adapt the calls:
+
+- `ByteString` is gone. Pass `&str` or `&[u8]`, and expect `&[u8]` back:
+  `mac.identifier()` instead of `mac.identifier().0`.
+- `Verifier::verify` takes `&[]` instead of `vec![]`.
+- `macaroon::initialize()` is no longer needed. Remove it.
+
+`libmacaroon` lists [all the differences](https://github.com/connyay/libmacaroon/blob/v0.4.0/README.md#api-changes-from-macaroon-030).
+
+The token format is the same, so the new crate doesn't invalidate tokens you
+have sold. Only those with a `with_bound` caveat have to be bought again, for
+the reason given under [Caveats](#caveats-what-a-token-is-bound-to).
+
 ## Example
 ```rust
 #[macro_use] extern crate rocket;
