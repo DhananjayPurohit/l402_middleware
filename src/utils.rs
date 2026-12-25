@@ -17,7 +17,9 @@ pub fn parse_l402_header(auth_field: &str) -> Result<(Macaroon, PaymentPreimage)
     let splitted: Vec<&str> = token.split(':').map(|s| s.trim()).collect();
   
     if splitted.len() != 2 {
-      return Err(format!("L402 does not have the right format: {}", auth_field));
+      // Never repeat the header here. It may hold a Bearer or Basic credential, and this
+      // error ends up in logs.
+      return Err("L402 does not have the right format".to_string());
     }
   
     let macaroon_string = splitted[0].to_string();
@@ -98,7 +100,15 @@ pub fn get_preimage_from_string(preimage_string: String) -> Result<PaymentPreima
 
 #[cfg(test)]
 mod tests {
-  use super::parse_ln_address;
+  use super::{parse_l402_header, parse_ln_address};
+
+  #[test]
+  fn header_errors_do_not_repeat_the_header() {
+    for header in ["Bearer s3cret", "Basic czNjcmV0", "L402 s3cret", "L402 a:s3cret:b", "L402 s3cret:s3cret"] {
+      let error = parse_l402_header(header).unwrap_err();
+      assert!(!error.contains("s3cret") && !error.contains("czNjcmV0"), "{error}");
+    }
+  }
 
   #[test]
   fn ln_address_accepts_the_forms_lud16_allows() {
