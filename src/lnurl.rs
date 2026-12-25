@@ -1,7 +1,7 @@
 use crate::lndrpc::lnrpc;
 use bitcoin::hashes::Hash;
 use lightning_invoice::{Bolt11Invoice, SignedRawBolt11Invoice};
-use reqwest::{Client, Error};
+use reqwest::{redirect::Policy, Client, Response, Url};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -110,16 +110,68 @@ impl lnclient::LNClient for LnAddressUrlResJson {
     }
 }
 
-async fn do_get_request(url: &str) -> Result<String, Error> {
+/// Room for any LNURL reply: LUD-06 allows a thumbnail of 136536 characters.
+const MAX_REPLY_BYTES: usize = 256 * 1024;
+
+/// GET a URL the wallet server may have chosen: it names the callback, and it
+/// can answer with a redirect.
+async fn do_get_request(url: &str) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    let url = Url::parse(url)?;
+    // LUD-01: https, or http to an onion service. Plain http would let the
+    // wallet server reach internal services that trust this host.
+    let onion = url.host_str().is_some_and(|host| host.ends_with(".onion"));
+    if !onion && url.scheme() != "https" {
+        return Err(format!("LNURL server gave a URL that is not https: {url}").into());
+    }
     // The caller is holding a request open while this runs, so a provider that
     // stops answering has to fail rather than block indefinitely.
     let client = Client::builder()
         .timeout(std::time::Duration::from_secs(10))
+        .https_only(!onion)
+        .redirect(if onion { Policy::none() } else { Policy::default() })
         .build()?;
 
-    let raw_resp = client.get(url).send().await?;
-    let resp = raw_resp.error_for_status()?;
+    read_reply(client.get(url).send().await?.error_for_status()?).await
+}
 
-    let text = resp.text().await?;
-    Ok(text)
+async fn read_reply(mut resp: Response) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if body.len() + chunk.len() > MAX_REPLY_BYTES {
+            return Err(format!("LNURL server sent more than {MAX_REPLY_BYTES} bytes").into());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&body).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run<T>(future: impl Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(future)
+    }
+
+    #[test]
+    fn plain_http_is_never_contacted() {
+        let service = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        service.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/admin", service.local_addr().unwrap());
+
+        assert!(run(do_get_request(&url)).is_err());
+        assert!(service.accept().is_err(), "the service got a connection");
+    }
+
+    #[test]
+    fn replies_are_capped() {
+        let reply = |len| run(read_reply(http::Response::new(vec![b' '; len]).into()));
+
+        assert!(reply(MAX_REPLY_BYTES).is_ok());
+        assert!(reply(MAX_REPLY_BYTES + 1).is_err());
+    }
 }
