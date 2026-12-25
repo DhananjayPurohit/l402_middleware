@@ -32,7 +32,7 @@ impl L402Middleware {
         caveat_func: CaveatFunc,
     ) -> Result<L402Middleware, Box<dyn Error + Send + Sync>> {
         // Fail now rather than on the first request
-        signing_key(&ln_client_config.root_key)?;
+        signing_key::<&str>(&ln_client_config.root_key, &[])?;
 
         // Initialize the LNClient using the configuration
         let ln_client = lnclient::LNClientConn::init(&ln_client_config).await?;

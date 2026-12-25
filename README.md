@@ -73,7 +73,10 @@ l402::verify_l402_binding(&mac, &binding, root_key, preimage)?;
 **Bind the method.** A binding always carries `RequestMethod`, so a token bought
 for `GET` will not satisfy a `POST`. Hand-rolled caveat lists frequently omit
 this, and a token that ignores the method is a token that can be replayed
-against a different handler on the same path.
+against a different handler on the same path. `verify_l402_binding` rejects
+tokens that were sold without a scope or a method. Those sold before version
+2.3.8 can't be told apart and keep working for every method; to end them, change
+the root key.
 
 **Use `verify_l402_binding` where scope matters.** The older `verify_l402`
 exact-matches whatever caveat strings you hand it. It cannot evaluate

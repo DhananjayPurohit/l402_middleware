@@ -144,11 +144,7 @@ impl RequestBinding {
         if self.bound.is_empty() {
             return Ok(());
         }
-        let predicates: Vec<&[u8]> = mac
-            .first_party_caveats()
-            .into_iter()
-            .filter_map(|c| c.as_first_party().map(|fp| fp.predicate()))
-            .collect();
+        let predicates = predicates(mac);
         for (key, value) in &self.bound {
             let prefix = format!("{} = ", key);
             let mut seen = false;
@@ -192,15 +188,32 @@ impl RequestBinding {
             // Falling through to `true` here would let a token minted for one
             // route/realm/method verify against any other — an auth bypass.
             // The same goes for an expiry that is spelled in another way.
-            !RESERVED_KEYS.contains(&caveat_key(s))
+            reserved_key(predicate).is_none()
         });
         verifier
     }
 }
 
-/// The key of a `Key = value` caveat, or the whole caveat if it has no value.
-fn caveat_key(caveat: &str) -> &str {
-    caveat.split('=').next().unwrap_or_default().trim()
+/// The first-party caveats of `mac`, in the order they were added.
+pub(crate) fn predicates(mac: &Macaroon) -> Vec<&[u8]> {
+    mac.first_party_caveats()
+        .into_iter()
+        .filter_map(|c| c.as_first_party().map(|fp| fp.predicate()))
+        .collect()
+}
+
+/// Which of the caveats this module owns `predicate` is, in whatever spelling.
+fn reserved_key(predicate: &[u8]) -> Option<&'static str> {
+    let key = std::str::from_utf8(predicate).ok()?.split('=').next()?.trim();
+    RESERVED_KEYS.into_iter().find(|reserved| *reserved == key)
+}
+
+/// Whether a token with these caveats is limited to a scope and a method.
+pub(crate) fn has_scope_and_method<C: AsRef<[u8]>>(caveats: &[C]) -> bool {
+    let has = |keys: &[&str]| {
+        caveats.iter().filter_map(|c| reserved_key(c.as_ref())).any(|key| keys.contains(&key))
+    };
+    has(&["RequestPath", "Realm"]) && has(&["RequestMethod"])
 }
 
 pub(crate) const EXPIRY_PREFIX: &str = "ExpiresAt = ";
@@ -215,9 +228,10 @@ pub(crate) fn is_in_future(expiry: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::l402::verify_l402_binding;
+    use crate::l402::{verify_l402, verify_l402_binding, verify_l402_with_verifier};
     use crate::macaroon_util::get_macaroon_as_string;
     use crate::utils::parse_l402_header;
+    use libmacaroon::MacaroonKey;
     use lightning::types::payment::{PaymentHash, PaymentPreimage};
 
     const ROOT_KEY: [u8; 4] = [1, 2, 3, 4];
@@ -232,6 +246,23 @@ mod tests {
         let hex_preimage = hex::encode(preimage.0);
         let auth = format!("{}:{}", mac_str, hex_preimage);
         parse_l402_header(&auth).unwrap()
+    }
+
+    // The same as version 2.3.7 minted it, with one key for all tokens.
+    fn mint_2_3_7(caveats: &[String]) -> (Macaroon, PaymentPreimage) {
+        let preimage = PaymentPreimage([7u8; 32]);
+        let key = MacaroonKey::generate(&ROOT_KEY);
+        let mut mac = Macaroon::create(Some("L402"), &key, PaymentHash::from(preimage).0).unwrap();
+        for caveat in caveats {
+            mac.add_first_party_caveat(caveat).unwrap();
+        }
+        (mac, preimage)
+    }
+
+    // What any holder can do to a token, without the root key.
+    fn append(mut mac: Macaroon, caveat: &str) -> Macaroon {
+        mac.add_first_party_caveat(caveat).unwrap();
+        mac
     }
 
     #[test]
@@ -284,6 +315,47 @@ mod tests {
         let (mac, preimage) = mint(RequestBinding::realm("blobs", "GET").to_caveats());
         let path_binding = RequestBinding::path("/aaaa", "GET");
         assert!(verify_l402_binding(&mac, &path_binding, ROOT_KEY.to_vec(), preimage).is_err());
+    }
+
+    #[test]
+    fn token_sold_without_scope_or_method_rejected() {
+        let binding = RequestBinding::path("/a", "POST");
+        for (sold, missing) in [
+            ("RequestPath = /a", "RequestMethod = POST"),
+            ("RequestMethod = POST", "RequestPath = /a"),
+        ] {
+            let (mac, preimage) = mint(vec![sold.to_string()]);
+            assert!(verify_l402_binding(&mac, &binding, ROOT_KEY.to_vec(), preimage).is_err(), "{sold}");
+
+            let mac = append(mac, missing);
+            let caveats = binding.to_caveats();
+            let verifier = &mut binding.verifier();
+            assert!(verify_l402_binding(&mac, &binding, ROOT_KEY.to_vec(), preimage).is_err(), "{sold}");
+            assert!(verify_l402(&mac, caveats, ROOT_KEY.to_vec(), preimage).is_err(), "{sold}");
+            assert!(verify_l402_with_verifier(&mac, verifier, ROOT_KEY.to_vec(), preimage).is_err(), "{sold}");
+        }
+    }
+
+    #[test]
+    fn token_sold_without_method_works_only_as_sold() {
+        let sold = vec!["RequestPath = /a".to_string()];
+        let more = vec!["RequestPath = /a".to_string(), "Tier = gold".to_string()];
+        let mut verifier = Verifier::default();
+        verifier.satisfy_exact(&sold[0]);
+
+        let (mac, preimage) = mint(sold.clone());
+        assert!(verify_l402(&mac, sold.clone(), ROOT_KEY.to_vec(), preimage).is_ok());
+        assert!(verify_l402_with_verifier(&mac, &mut verifier, ROOT_KEY.to_vec(), preimage).is_ok());
+        let mac = append(mac, &more[1]);
+        assert!(verify_l402(&mac, more, ROOT_KEY.to_vec(), preimage).is_err());
+
+        // Those sold earlier can't be told from completed ones, so they keep working.
+        let (mac, preimage) = mint_2_3_7(&sold);
+        assert!(verify_l402(&mac, sold, ROOT_KEY.to_vec(), preimage).is_ok());
+        for (path, valid) in [("/a", true), ("/b", false)] {
+            let binding = RequestBinding::path(path, "POST");
+            assert_eq!(verify_l402_binding(&mac, &binding, ROOT_KEY.to_vec(), preimage).is_ok(), valid);
+        }
     }
 
     #[test]

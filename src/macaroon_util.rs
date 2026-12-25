@@ -1,26 +1,63 @@
+use hkdf::Hkdf;
 use libmacaroon::{Format, Macaroon, MacaroonKey};
 use lightning::types::payment::{PaymentHash};
+use sha2::Sha256;
+use crate::caveats::has_scope_and_method;
 use crate::l402;
 
-/// The key that tokens are signed with. Everyone knows the one for a blank root key, so that
-/// is refused.
-pub(crate) fn signing_key(root_key: &[u8]) -> Result<MacaroonKey, String> {
+/// The key for a token that is sold with `caveats`.
+///
+/// Whoever holds a token can add caveats to it. One that is sold without a scope or a method
+/// could be completed that way, for any path or method. So its key depends on the caveats it
+/// is sold with, and it stops working once there are more.
+///
+/// Everyone knows the key for a blank root key, so that is refused.
+pub(crate) fn signing_key<C: AsRef<[u8]>>(root_key: &[u8], caveats: &[C]) -> Result<MacaroonKey, String> {
     if root_key.trim_ascii().is_empty() {
         return Err("The root key is blank. Set it to a secret, e.g. from `openssl rand -hex 32`".to_string());
     }
-    Ok(MacaroonKey::generate(root_key))
+    if has_scope_and_method(caveats) {
+        return Ok(MacaroonKey::generate(root_key));
+    }
+    let mut sold: Vec<&[u8]> = caveats.iter().map(AsRef::as_ref).collect();
+    sold.sort_unstable();
+    sold.dedup();
+    let mut info = b"l402_middleware: no scope or no method".to_vec();
+    for caveat in sold {
+        info.extend((caveat.len() as u64).to_be_bytes());
+        info.extend(caveat);
+    }
+    let mut key = [0u8; 32];
+    Hkdf::<Sha256>::new(None, root_key)
+        .expand(&info, &mut key)
+        .expect("32 bytes is a valid HKDF output length");
+    Ok(MacaroonKey::generate(&key))
+}
+
+/// The keys to try for a token that carries `caveats`.
+pub(crate) fn verification_keys<C: AsRef<[u8]>>(root_key: &[u8], caveats: &[C]) -> Result<Vec<MacaroonKey>, String> {
+    let mut keys = vec![signing_key(root_key, caveats)?];
+    if !has_scope_and_method(caveats) {
+        // Up to version 2.3.7 all tokens had the same key, and those keep working.
+        keys.push(MacaroonKey::generate(root_key));
+    }
+    Ok(keys)
 }
 
 /// Mint a token for `payment_hash`, signed with `root_key`.
 ///
 /// Whoever knows or guesses the root key can make tokens without paying, so use at least 32
 /// random bytes. A blank one is an error.
+///
+/// Build `caveats` with [`crate::caveats::RequestBinding::to_caveats`]. A token without a
+/// scope or a method can only be used with exactly the caveats it was sold with, and versions
+/// before 2.3.8 don't accept it.
 pub fn get_macaroon_as_string(
     payment_hash: PaymentHash,
     caveats: Vec<String>,
     root_key: Vec<u8>,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    let key = signing_key(&root_key)?;
+    let key = signing_key(&root_key, &caveats)?;
 
     let mut mac = Macaroon::create(Some(l402::L402_HEADER), &key, payment_hash.0)?;
 
@@ -97,6 +134,19 @@ mod tests {
                     .unwrap();
             assert_eq!(minted, token);
         }
+    }
+
+    // Computed from the macaroon and HKDF specs. A later version has to use the same key for
+    // these tokens, or the ones already sold stop working.
+    #[test]
+    fn mints_the_golden_token_without_a_method() {
+        let caveats = vec!["RequestPath = /a".to_string(), "Tier = gold".to_string()];
+        let root_key = b"ngx_l402 golden vector root key!".to_vec();
+        let payment_hash = PaymentHash::from(PaymentPreimage([0x11; 32]));
+        assert_eq!(
+            get_macaroon_as_string(payment_hash, caveats, root_key).unwrap(),
+            "MDAxMmxvY2F0aW9uIEw0MDIKMDAzMGlkZW50aWZpZXIgAtRJox-7JnyPNS6ZaKeePl_JXBu-qlAv1kVOveWkvtwKMDAxOWNpZCBSZXF1ZXN0UGF0aCA9IC9hCjAwMTRjaWQgVGllciA9IGdvbGQKMDAyZnNpZ25hdHVyZSAZEOPdQCuRliPG-sEfEkuYT1lHKZIBBzudjq14xpbs0Qo=",
+        );
     }
 
     #[test]
