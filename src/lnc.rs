@@ -377,6 +377,13 @@ pub fn parse_pairing_phrase(phrase: &str) -> Result<LNCPairingData, Box<dyn Erro
 pub fn parse_pairing_phrase_from_entropy(entropy_hex: &str) -> Result<LNCPairingData, Box<dyn Error + Send + Sync>> {
     let passphrase_entropy = hex::decode(entropy_hex.trim())
         .map_err(|e| format!("Invalid entropy hex: {}", e))?;
+    // Anything else is no pairing secret, and a short one could be guessed.
+    if passphrase_entropy.len() != NUM_PASSPHRASE_ENTROPY_BYTES {
+        return Err(format!(
+            "Invalid pairing secret: expected {} bytes, got {}",
+            NUM_PASSPHRASE_ENTROPY_BYTES, passphrase_entropy.len()
+        ).into());
+    }
     
     // Never log the entropy — stream ID and SPAKE2 passphrase both derive from it.
     eprintln!("Passphrase entropy: {} bytes", passphrase_entropy.len());

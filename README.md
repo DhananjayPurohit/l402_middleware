@@ -219,6 +219,11 @@ fn protected(l402_info: l402::L402Info) -> (Status, Json<Response>) {
     (status, Json(response))
 }
 
+// A variable that is set but left blank, as in .env_example, counts as unset.
+fn optional_env(name: &str) -> Option<String> {
+    env::var(name).ok().filter(|value| !value.trim().is_empty())
+}
+
 #[launch]
 pub async fn rocket() -> rocket::Rocket<rocket::Build> {
      // Load environment variables from .env file
@@ -246,8 +251,8 @@ pub async fn rocket() -> rocket::Rocket<rocket::Build> {
         },
         "LND" => {
             // Check if using LNC
-            let lnc_pairing_phrase = env::var("LNC_PAIRING_PHRASE").ok();
-            let lnc_mailbox_server = env::var("LNC_MAILBOX_SERVER").ok();
+            let lnc_pairing_phrase = optional_env("LNC_PAIRING_PHRASE");
+            let lnc_mailbox_server = optional_env("LNC_MAILBOX_SERVER");
             
             // Configure based on connection type
             let lnd_options = if lnc_pairing_phrase.is_some() {
@@ -266,7 +271,7 @@ pub async fn rocket() -> rocket::Rocket<rocket::Build> {
                     address: Some(env::var("LND_ADDRESS").expect("LND_ADDRESS not found in .env")),
                     macaroon_file: Some(env::var("MACAROON_FILE_PATH").expect("MACAROON_FILE_PATH not found in .env")),
                     cert_file: Some(env::var("CERT_FILE_PATH").expect("CERT_FILE_PATH not found in .env")),
-                    socks5_proxy: env::var("SOCKS5_PROXY").ok(), // Optional: e.g., "127.0.0.1:9050" for Tor
+                    socks5_proxy: optional_env("SOCKS5_PROXY"), // Optional: e.g., "127.0.0.1:9050" for Tor
                     lnc_pairing_phrase: None,
                     lnc_mailbox_server: None,
                 }

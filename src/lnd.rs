@@ -197,8 +197,10 @@ impl LNDWrapper {
             .clone()
             .ok_or("LN_CLIENT_TYPE is LND but lnd_config is missing")?;
         
-        // Check if LNC pairing phrase is provided
-        let connection = if let Some(pairing_phrase) = &lnd_options.lnc_pairing_phrase {
+        // Check if LNC pairing phrase is provided. A variable that is set but empty isn't one.
+        let pairing_phrase = lnd_options.lnc_pairing_phrase.as_deref()
+            .filter(|phrase| !phrase.trim().is_empty());
+        let connection = if let Some(pairing_phrase) = pairing_phrase {
             // Use LNC connection
             Self::connect_lnc(pairing_phrase, &lnd_options).await?
         } else {
@@ -373,12 +375,10 @@ impl LNDWrapper {
         let pairing_phrase = pairing_phrase.trim();
         
         // Check if it's a hex string (pairing_secret) or mnemonic phrase
-        // Pairing_secret hex strings are typically 14-32 hex characters (28-64 hex chars)
+        // Pairing_secret is 14 bytes, so 28 hex characters
         // Mnemonics are 10 words separated by spaces
         let trimmed = pairing_phrase.trim();
-        let is_hex = trimmed.len() <= 64
-            && !trimmed.contains(' ')
-            && trimmed.chars().all(|c| c.is_ascii_hexdigit());
+        let is_hex = trimmed.chars().all(|c| c.is_ascii_hexdigit());
 
         let pairing_data = if is_hex {
             // Never log `trimmed` — it is the raw LNC pairing entropy.
@@ -663,6 +663,33 @@ impl AsyncWrite for MailboxConnectionWrapper {
 #[cfg(test)]
 mod lnc_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn blank_or_short_pairing_secret_is_rejected() {
+        // "" is what env::var("LNC_PAIRING_PHRASE").ok() yields for a set-but-blank variable.
+        for (phrase, error) in [("", "LND_ADDRESS"), ("  ", "LND_ADDRESS"), ("00", "pairing secret")] {
+            let config = lnclient::LNClientConfig {
+                ln_client_type: "LND".to_string(),
+                lnd_config: Some(LNDOptions {
+                    address: None,
+                    macaroon_file: None,
+                    cert_file: None,
+                    socks5_proxy: None,
+                    lnc_pairing_phrase: Some(phrase.to_string()),
+                    lnc_mailbox_server: Some("mailbox.example:443".to_string()),
+                }),
+                lnurl_config: None,
+                nwc_config: None,
+                cln_config: None,
+                bolt12_config: None,
+                eclair_config: None,
+                root_key: vec![7u8; 32],
+            };
+            let result = LNDWrapper::new_client(&config).await.map(|_| ());
+            let message = result.expect_err("accepted as a pairing secret").to_string();
+            assert!(message.contains(error), "{phrase:?}: {message}");
+        }
+    }
 
     // The relay keeps the sockets open, so nothing but the silence tells that the node is gone.
     #[tokio::test]
