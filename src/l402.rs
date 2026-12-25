@@ -1,5 +1,5 @@
 use lightning::types::payment::{PaymentHash, PaymentPreimage};
-use macaroon::{Macaroon, Verifier, MacaroonKey, Caveat};
+use libmacaroon::{Macaroon, MacaroonKey, Verifier};
 #[cfg(feature = "rocket")]
 use rocket::{request, Request};
 use hex;
@@ -82,17 +82,14 @@ pub fn verify_l402(
 ) -> Result<(), Box<dyn std::error::Error>> {
     // verify() checks macaroon ⊆ required; nothing checks the reverse, so a
     // duplicate can pad the count in place of a missing caveat.
-    let mac_predicates: Vec<Vec<u8>> = mac
+    let mac_predicates: Vec<&[u8]> = mac
         .first_party_caveats()
         .into_iter()
-        .filter_map(|c| match c {
-            Caveat::FirstParty(fp) => Some(fp.predicate().0),
-            _ => None,
-        })
+        .filter_map(|c| c.as_first_party().map(|fp| fp.predicate()))
         .collect();
 
     for required in &caveats {
-        if !mac_predicates.iter().any(|p| p.as_slice() == required.as_bytes()) {
+        if !mac_predicates.iter().any(|p| *p == required.as_bytes()) {
             return Err("Error validating macaroon: Caveats don't match".into());
         }
     }
@@ -101,13 +98,13 @@ pub fn verify_l402(
     let mut verifier = Verifier::default();
     
     for caveat in caveats {
-        verifier.satisfy_exact(caveat.into());
+        verifier.satisfy_exact(caveat);
     }
 
-    match verifier.verify(&mac, &mac_key, Default::default()) {
+    match verifier.verify(mac, &mac_key, &[]) {
         Ok(_) => {
             let payment_hash: PaymentHash = PaymentHash::from(preimage);
-            let id_bytes = &mac.identifier().clone().0;
+            let id_bytes = mac.identifier();
             if macaroon_id_matches_payment_hash(id_bytes, &payment_hash) {
                 Ok(())
             } else {
@@ -168,7 +165,7 @@ mod tests {
     #[test]
     fn every_required_caveat_must_be_present() {
         use lightning::types::payment::{PaymentHash, PaymentPreimage};
-        use macaroon::{ByteString, Macaroon, MacaroonKey};
+        use libmacaroon::{Macaroon, MacaroonKey};
 
         let root_key = vec![7u8; 32];
         let key = MacaroonKey::generate(&root_key);
@@ -176,10 +173,9 @@ mod tests {
         let payment_hash = PaymentHash::from(preimage);
 
         let mint = |caveats: &[&str]| {
-            let mut mac =
-                Macaroon::create(Some("L402".into()), &key, payment_hash.0.into()).unwrap();
+            let mut mac = Macaroon::create(Some("L402"), &key, payment_hash.0).unwrap();
             for c in caveats {
-                mac.add_first_party_caveat(ByteString::from(*c));
+                mac.add_first_party_caveat(*c).unwrap();
             }
             mac
         };
@@ -246,10 +242,10 @@ pub fn verify_l402_with_verifier(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mac_key = MacaroonKey::generate(&root_key);
     
-    match verifier.verify(&mac, &mac_key, Default::default()) {
+    match verifier.verify(mac, &mac_key, &[]) {
         Ok(_) => {
             let payment_hash: PaymentHash = PaymentHash::from(preimage);
-            let id_bytes = &mac.identifier().clone().0;
+            let id_bytes = mac.identifier();
             if macaroon_id_matches_payment_hash(id_bytes, &payment_hash) {
                 Ok(())
             } else {

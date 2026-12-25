@@ -1,5 +1,5 @@
 use lightning::types::payment::{PaymentPreimage};
-use macaroon::Macaroon;
+use libmacaroon::Macaroon;
 use hex;
 
 pub fn parse_l402_header(auth_field: &str) -> Result<(Macaroon, PaymentPreimage), String> {

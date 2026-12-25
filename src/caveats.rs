@@ -14,11 +14,11 @@
 //! it fall through — otherwise a token minted for one route/realm/method would
 //! validate against another (an auth bypass). That guard lives in exactly one
 //! place — `RequestBinding::verifier` — and is covered by the bypass tests at
-//! the bottom of this file. Bound caveats can't be guarded there (the general
-//! callback is a plain `fn` and doesn't know the binding's keys), so
+//! the bottom of this file. Bound caveats can't be guarded there (a verifier
+//! only judges the caveats a token carries, so it can't require one), so
 //! `RequestBinding::check_bound` enforces them; `verify_l402_binding` runs both.
 
-use macaroon::{Caveat, Macaroon, Verifier};
+use libmacaroon::{Macaroon, Verifier};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The protection space a macaroon is bound to.
@@ -136,22 +136,18 @@ impl RequestBinding {
     /// Check `mac` against the bound caveats: every bound key must appear, and
     /// every caveat under a bound key must carry exactly the bound value.
     ///
-    /// This runs outside the [`Verifier`] because the macaroon crate's general
-    /// callbacks are plain `fn` pointers and cannot know which keys this binding
-    /// holds, and because a verifier only judges caveats that are present — a
-    /// token minted before the binding existed (no `McpTool` at all) would pass.
+    /// This runs outside the [`Verifier`] because a verifier only judges caveats
+    /// that are present — a token minted before the binding existed (no
+    /// `McpTool` at all) would pass.
     /// [`crate::l402::verify_l402_binding`] runs it on every verification.
     pub fn check_bound(&self, mac: &Macaroon) -> Result<(), String> {
         if self.bound.is_empty() {
             return Ok(());
         }
-        let predicates: Vec<Vec<u8>> = mac
+        let predicates: Vec<&[u8]> = mac
             .first_party_caveats()
-            .iter()
-            .filter_map(|c| match c {
-                Caveat::FirstParty(fp) => Some(fp.predicate().0),
-                _ => None,
-            })
+            .into_iter()
+            .filter_map(|c| c.as_first_party().map(|fp| fp.predicate()))
             .collect();
         for (key, value) in &self.bound {
             let prefix = format!("{} = ", key);
@@ -179,13 +175,13 @@ impl RequestBinding {
     /// [`crate::l402::verify_l402_binding`], which runs both.
     pub fn verifier(&self) -> Verifier {
         let mut verifier = Verifier::default();
-        verifier.satisfy_exact(self.scope.caveat().into());
-        verifier.satisfy_exact(format!("RequestMethod = {}", self.method).into());
+        verifier.satisfy_exact(self.scope.caveat());
+        verifier.satisfy_exact(format!("RequestMethod = {}", self.method));
         for caveat in self.bound_caveats() {
-            verifier.satisfy_exact(caveat.into());
+            verifier.satisfy_exact(caveat);
         }
         verifier.satisfy_general(|predicate| {
-            let s = match std::str::from_utf8(&predicate.0) {
+            let s = match std::str::from_utf8(predicate) {
                 Ok(s) => s,
                 Err(_) => return false,
             };
@@ -225,7 +221,7 @@ mod tests {
 
     // Mint a macaroon carrying `caveats`, bound to the payment hash of a fixed
     // preimage, and return the parseable "<macaroon>:<preimage_hex>" auth value.
-    fn mint(caveats: Vec<String>) -> (macaroon::Macaroon, PaymentPreimage) {
+    fn mint(caveats: Vec<String>) -> (libmacaroon::Macaroon, PaymentPreimage) {
         let preimage = PaymentPreimage([7u8; 32]);
         let payment_hash = PaymentHash::from(preimage);
         let mac_str = get_macaroon_as_string(payment_hash, caveats, ROOT_KEY.to_vec()).unwrap();
