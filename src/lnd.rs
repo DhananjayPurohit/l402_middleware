@@ -1,4 +1,4 @@
-use std::{error::Error, sync::Arc, future::Future, pin::Pin, str::FromStr};
+use std::{error::Error, sync::{Arc, Weak}, future::Future, pin::Pin, str::FromStr};
 use tokio::sync::Mutex;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::{timeout, Duration};
@@ -22,6 +22,10 @@ use crate::lnc;
 /// waits on both. One budget rather than one each, so the total stays
 /// predictable for whatever guard the caller has around the request.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// How long a call waits while another one is starting the LNC session. Longer than one
+/// attempt takes, but short enough that calls don't pile up while a node is offline.
+const LNC_SETUP_WAIT: Duration = Duration::from_secs(90);
 
 // ---- TLS stream wrappers for custom connectors -----------------------------------------
 
@@ -104,13 +108,26 @@ pub struct LNDOptions {
 enum LNDConnectionType {
     /// Standard direct TLS or SOCKS5 connection — fully initialised LightningClient
     Traditional(Arc<Mutex<LndLightningClient>>),
-    /// LNC mailbox connection — lazily initialised client
+    /// LNC mailbox connection — started by the first call, and again after it was lost
     LNC {
         mailbox: Arc<Mutex<lnc::LNCMailbox>>,
-        client: Arc<Mutex<Option<LndLightningClient>>>,
+        session: Arc<Mutex<Option<LncSession>>>,
         pairing_phrase: String,
         mailbox_server: String,
     },
+}
+
+/// An LNC session and the gRPC client that runs on it.
+struct LncSession {
+    client: LndLightningClient,
+    /// The gRPC transport holds the only strong reference, and drops it when the session ends.
+    connection: Weak<Mutex<lnc::MailboxConnection>>,
+}
+
+impl LncSession {
+    fn has_ended(&self) -> bool {
+        self.connection.strong_count() == 0
+    }
 }
 
 pub struct LNDWrapper {
@@ -124,10 +141,10 @@ impl Clone for LNDConnectionType {
     fn clone(&self) -> Self {
         match self {
             LNDConnectionType::Traditional(c) => LNDConnectionType::Traditional(Arc::clone(c)),
-            LNDConnectionType::LNC { mailbox, client, pairing_phrase, mailbox_server } => {
+            LNDConnectionType::LNC { mailbox, session, pairing_phrase, mailbox_server } => {
                 LNDConnectionType::LNC {
                     mailbox: Arc::clone(mailbox),
-                    client: Arc::clone(client),
+                    session: Arc::clone(session),
                     pairing_phrase: pairing_phrase.clone(),
                     mailbox_server: mailbox_server.clone(),
                 }
@@ -384,83 +401,93 @@ impl LNDWrapper {
         // Store the mailbox and prepare for client reuse
         Ok(LNDConnectionType::LNC {
             mailbox: Arc::new(Mutex::new(mailbox)),
-            client: Arc::new(Mutex::new(None)),
+            session: Arc::new(Mutex::new(None)),
             pairing_phrase: pairing_phrase.to_string(),
             mailbox_server,
         })
     }
 
     /// Add invoice through LNC mailbox connection using proper gRPC client.
-    /// Connection-reusable version that keeps the gRPC client alive.
     async fn add_invoice_via_lnc(
         mailbox: &Arc<Mutex<lnc::LNCMailbox>>,
-        client_cache: &Arc<Mutex<Option<LndLightningClient>>>,
+        session: &Arc<Mutex<Option<LncSession>>>,
         invoice: lnrpc::Invoice,
     ) -> Result<lnrpc::AddInvoiceResponse, Box<dyn Error + Send + Sync>> {
-        // Atomically take the cached client. If it is absent (first call or prior error),
-        // create a fresh one. This single lock-and-take eliminates the TOCTOU window that
-        // existed when check and take were two separate lock acquisitions.
-        let cached = client_cache.lock().await.take();
-        let mut lightning_client = if let Some(client) = cached {
-            eprintln!("✅ Reusing cached gRPC client");
-            client
-        } else {
-            eprintln!("🔄 No cached gRPC client, creating new connection...");
-            Self::setup_lnc_client(mailbox).await?
-        };
-
-        eprintln!("📤 Sending AddInvoice request...");
+        // Calls run side by side on one session, so no lock is held while waiting for this one.
+        let mut client = Self::lnc_client(mailbox, session).await?;
         // MacaroonInterceptor (baked into the client at setup time) handles auth — no manual insert needed.
-        match lightning_client.add_invoice(Request::new(invoice)).await {
-            Ok(response) => {
-                eprintln!("✅ LNC AddInvoice successful");
-                *client_cache.lock().await = Some(lightning_client);
-                Ok(response.into_inner())
+        client.add_invoice(Request::new(invoice)).await
+            .map(|response| response.into_inner())
+            .map_err(|e| format!("gRPC call failed: {}", e).into())
+    }
+
+    /// The client of the current LNC session. Starts a session if there is none or it has ended.
+    async fn lnc_client(
+        mailbox: &Arc<Mutex<lnc::LNCMailbox>>,
+        session: &Arc<Mutex<Option<LncSession>>>,
+    ) -> Result<LndLightningClient, Box<dyn Error + Send + Sync>> {
+        let mailbox = Arc::clone(mailbox);
+        let session = Arc::clone(session);
+        // In a task of its own, so that a caller that gives up doesn't throw away a half
+        // finished handshake. The next caller gets the session.
+        tokio::spawn(async move {
+            // Holding the lock during the handshake keeps other callers from starting a second one.
+            let mut session = timeout(LNC_SETUP_WAIT, session.lock()).await
+                .map_err(|_| "Timeout waiting for the LNC session")?;
+            if let Some(current) = session.as_ref().filter(|current| !current.has_ended()) {
+                return Ok(current.client.clone());
             }
-            Err(e) => {
-                eprintln!("❌ AddInvoice failed: {}", e);
-                // Do not cache on error — connection is likely broken; force fresh handshake.
-                // TODO: Investigate GoBN seq wrap-around causing Noise nonce desync
-                Err(format!("gRPC call failed: {}", e).into())
+            *session = None;
+            let started = Self::setup_lnc_client(&mailbox).await?;
+            let client = started.client.clone();
+            *session = Some(started);
+            Ok(client)
+        })
+        .await
+        .map_err(|e| format!("LNC session setup failed: {}", e))?
+    }
+
+    /// A gRPC channel over an LNC connection. The channel is the only one to hold on to the
+    /// connection, and drops it when either of them ends.
+    async fn lnc_channel(
+        connection: Arc<Mutex<lnc::MailboxConnection>>,
+    ) -> Result<Channel, Box<dyn Error + Send + Sync>> {
+        // Create a connector using tower::service_fn that routes gRPC over the LNC mailbox stream.
+        // tonic calls it again when the connection is lost, but that takes a new handshake.
+        let mut connection = Some(connection);
+        let connector = tower::service_fn(move |_uri: http::Uri| {
+            let connection = connection.take();
+            async move {
+                match connection {
+                    Some(connection) => Ok(TokioIo::new(MailboxConnectionWrapper { connection })),
+                    None => Err(std::io::Error::new(
+                        std::io::ErrorKind::NotConnected,
+                        "the LNC session has ended",
+                    )),
+                }
             }
-        }
+        });
+
+        // Create a tonic channel using the mailbox as transport
+        Endpoint::from_static("http://localhost:10009")
+            .http2_keep_alive_interval(Duration::from_secs(30))
+            .keep_alive_timeout(Duration::from_secs(10))
+            .connect_with_connector(connector)
+            .await
+            .map_err(|e| format!("Failed to create gRPC channel: {}", e).into())
     }
 
     /// Setup a new LNC client connection.
     async fn setup_lnc_client(
         mailbox: &Arc<Mutex<lnc::LNCMailbox>>,
-    ) -> Result<LndLightningClient, Box<dyn Error + Send + Sync>> {
-        // Get or create the mailbox connection (lazy connection)
-        let mut mailbox_guard = mailbox.lock().await;
-        let connection_arc = mailbox_guard.get_connection().await?;
-        
-        // Extract auth_data for gRPC metadata
-        let auth_data = mailbox_guard.auth_data.clone();
-        drop(mailbox_guard);
-
-        // Extract the connection and get the http2_ready Arc for monitoring
-        let connection = connection_arc.clone();
-        let http2_ready = {
-            let conn_guard = connection_arc.lock().await;
-            Arc::clone(&conn_guard.http2_ready)
+    ) -> Result<LncSession, Box<dyn Error + Send + Sync>> {
+        let (connection, auth_data) = {
+            let mut mailbox = mailbox.lock().await;
+            (mailbox.connect_to_mailbox().await?, mailbox.auth_data.clone())
         };
-
-        // Create a connector using tower::service_fn that routes gRPC over the LNC mailbox stream.
-        let connector = tower::service_fn(move |_uri: http::Uri| {
-            let conn = Arc::clone(&connection);
-            async move {
-                eprintln!("🔌 Using mailbox connection for gRPC transport");
-                Ok::<_, std::io::Error>(TokioIo::new(MailboxConnectionWrapper { connection: conn }))
-            }
-        });
-
-        // Create a tonic channel using the mailbox as transport
-        let channel = Endpoint::from_static("http://localhost:10009")
-            .http2_keep_alive_interval(Duration::from_secs(30))
-            .keep_alive_timeout(Duration::from_secs(10))
-            .connect_with_connector(connector)
-            .await
-            .map_err(|e| format!("Failed to create gRPC channel: {}", e))?;
+        let http2_ready = Arc::clone(&connection.lock().await.http2_ready);
+        let session_connection = Arc::downgrade(&connection);
+        let channel = Self::lnc_channel(connection).await?;
 
         // Wait for HTTP/2 SETTINGS exchange to complete
         eprintln!("⏳ Waiting for HTTP/2 SETTINGS exchange...");
@@ -485,15 +512,17 @@ impl LNDWrapper {
         // Test connection with GetInfo
         eprintln!("📤 Establishing connection with GetInfo...");
         let mut get_info_client = client.clone();
-        match get_info_client.get_info(Request::new(lnrpc::GetInfoRequest {})).await {
-            Ok(info_response) => eprintln!("✅ Connection established! Node: {}", info_response.get_ref().alias),
-            Err(e) => {
+        let get_info = get_info_client.get_info(Request::new(lnrpc::GetInfoRequest {}));
+        match timeout(CONNECT_TIMEOUT, get_info).await {
+            Ok(Ok(info_response)) => eprintln!("✅ Connection established! Node: {}", info_response.get_ref().alias),
+            Ok(Err(e)) => {
                 eprintln!("❌ GetInfo failed: {}", e);
                 return Err(format!("Failed to establish connection: {}", e).into());
             }
+            Err(_) => return Err("Failed to establish connection: GetInfo timed out".into()),
         }
 
-        Ok(client)
+        Ok(LncSession { client, connection: session_connection })
     }
 }
 
@@ -513,8 +542,8 @@ impl lnclient::LNClient for LNDWrapper {
                         .map(|r| r.into_inner())
                         .map_err(|e| -> Box<dyn Error + Send + Sync> { Box::new(e) })
                 }
-                LNDConnectionType::LNC { mailbox, client, .. } => {
-                    Self::add_invoice_via_lnc(&mailbox, &client, invoice).await
+                LNDConnectionType::LNC { mailbox, session, .. } => {
+                    Self::add_invoice_via_lnc(&mailbox, &session, invoice).await
                 }
             }
         })
@@ -628,5 +657,37 @@ impl AsyncWrite for MailboxConnectionWrapper {
                 std::task::Poll::Pending
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod lnc_tests {
+    use super::*;
+
+    // The relay keeps the sockets open, so nothing but the silence tells that the node is gone.
+    #[tokio::test]
+    async fn session_without_a_node_fails_the_call_and_is_replaced() {
+        let relay = lnc::tests::silent_relay().await;
+        let mut mailbox = lnc::tests::test_mailbox(relay);
+        let connection = mailbox.connect_without_node().await;
+        let dead = LncSession {
+            connection: Arc::downgrade(&connection),
+            client: {
+                let channel = LNDWrapper::lnc_channel(connection).await.unwrap();
+                make_lightning_client(channel, "00".to_string()).unwrap()
+            },
+        };
+        let mailbox = Arc::new(Mutex::new(mailbox));
+        let session = Arc::new(Mutex::new(Some(dead)));
+        let add_invoice = || async {
+            let call = LNDWrapper::add_invoice_via_lnc(&mailbox, &session, lnrpc::Invoice::default());
+            timeout(Duration::from_secs(20), call).await.expect("the call hangs").unwrap_err().to_string()
+        };
+
+        let first = add_invoice().await;
+        assert!(first.contains("gRPC call failed"), "{first}");
+        // This one tries to connect, which the silent relay doesn't answer either.
+        let next = add_invoice().await;
+        assert!(next.contains("No LNC session"), "{next}");
     }
 }
