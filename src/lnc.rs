@@ -766,7 +766,8 @@ impl LNCMailbox {
             
             match response {
                 Some(Ok(Message::Text(text))) => {
-                    eprintln!("📥 Server response: {}", text);
+                    // Never log the reply itself, it repeats the stream ID.
+                    eprintln!("📥 Server response: {} bytes", text.len());
                     
                     if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {
                         // Check for error response from Relay
@@ -976,7 +977,8 @@ impl LNCMailbox {
                     }
                 }
                 
-                Err(format!("Unexpected response from server: {}", text).into())
+                // The reply repeats the stream ID, and callers may pass this error on.
+                Err(format!("Unexpected response from server ({} bytes)", text.len()).into())
             }
             Ok(Message::Binary(data)) => {
                 eprintln!("📥 Binary response ({} bytes)", data.len());
@@ -1278,8 +1280,8 @@ impl GoBNConnection {
                 eprintln!("✅ GoBN DATA packet sent to WebSocket (seq={}), now flushing...", current_seq);
             }
             Err(e) => {
-                return Err(format!("Failed to send Noise message (seq {}): {}. Message length: {} bytes, stream_id: {}", 
-                    current_seq, e, msg_len, &self.send_sid_base64[..self.send_sid_base64.len().min(20)]).into());
+                return Err(format!("Failed to send Noise message (seq {}): {}. Message length: {} bytes",
+                    current_seq, e, msg_len).into());
             }
         }
         Ok(())
@@ -1710,10 +1712,10 @@ impl NoiseHandshakeState {
         self.local_ephemeral = Some(ephemeral);
         
         // Mix unmasked ephemeral into hash
+        // Never log the unmasked ephemeral or a hash of it. Act 1 sends it masked with
+        // the passphrase, so whoever has both can work out the mask.
         let ephem_pub_bytes = self.local_ephemeral.as_ref().unwrap().public_key().serialize();
-        eprintln!("🔍 Unmasked Ephemeral (33 bytes): {}", hex::encode(&ephem_pub_bytes));
         self.mix_hash(&ephem_pub_bytes);
-        eprintln!("🔍 Hash after ephemeral: {}", hex::encode(&self.handshake_digest));
         
         // Mask ephemeral with SPAKE2
         let masked_ephem = spake2_mask(
@@ -2600,11 +2602,6 @@ fn parse_settings_frame(payload: &[u8], flags: u8) {
 fn parse_headers_frame(payload: &[u8], flags: u8) {
     // Never log HEADERS contents — they carry the gRPC session auth credential.
     eprintln!("   📨 HEADERS frame payload: {} bytes, flags=0x{:02x}", payload.len(), flags);
-    
-    // Try to find recognizable patterns
-    if let Ok(s) = std::str::from_utf8(payload) {
-        eprintln!("   📨 As string: {}", s.chars().take(200).collect::<String>());
-    }
 }
 
 // Implement AsyncWrite for MailboxConnection  
@@ -2797,5 +2794,85 @@ mod tests {
             let remote = PublicKey::from_slice(&hex::decode(remote_hex).unwrap()).unwrap();
             assert_eq!(hex::encode(state.ecdh(&remote, &keypair).unwrap()), shared_hex);
         }
+    }
+
+    /// A listener for a pretend relay, and its URL.
+    async fn bind_relay() -> (tokio::net::TcpListener, String) {
+        loop {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}", listener.local_addr().unwrap());
+            // mailbox_base_url() strips ":443" anywhere, so avoid ports 443xx.
+            if !url.contains(":443") {
+                return (listener, url);
+            }
+        }
+    }
+
+    const TEST_ENTROPY: &str = "000102030405060708090a0b0c0d";
+
+    /// A mailbox for `relay` that skips the slow scrypt step.
+    fn test_mailbox(relay: String) -> LNCMailbox {
+        let data = parse_pairing_phrase_from_entropy(TEST_ENTROPY).unwrap();
+        let mut mailbox = LNCMailbox::new(data, Some(relay)).unwrap();
+        mailbox.stretched_passphrase = Some(vec![0x42; 32]);
+        mailbox
+    }
+
+    // Prints what `handshake_keeps_secrets_out_of_logs_and_errors` looks for. That test
+    // runs this one in a child process, to read what really ends up on stderr.
+    #[tokio::test]
+    #[ignore = "run by handshake_keeps_secrets_out_of_logs_and_errors"]
+    async fn handshake_log_probe() {
+        let keypair = Keypair::from_seckey_slice(&Secp256k1::new(), &[0x11; 32]).unwrap();
+        let mut state = NoiseHandshakeState::new(&keypair, vec![0x42; 32]).unwrap();
+        state.act1().unwrap();
+        let ephemeral = state.local_ephemeral.unwrap().public_key();
+        println!("ephemeral={}", hex::encode(ephemeral.serialize()));
+
+        // A relay whose first message on the stream is a leftover FIN.
+        let (listener, url) = bind_relay().await;
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                    while let Some(Ok(Message::Text(text))) = ws.next().await {
+                        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+                        // Only the receive subscription has a top-level stream_id.
+                        if let Some(sid) = json["stream_id"].as_str() {
+                            // "BQ==" is base64 for 0x05, a GoBN FIN.
+                            let reply = format!(
+                                r#"{{"result":{{"desc":{{"stream_id":"{}"}},"msg":"BQ=="}}}}"#,
+                                sid
+                            );
+                            ws.send(Message::Text(reply)).await.unwrap();
+                        }
+                    }
+                });
+            }
+        });
+        let error = test_mailbox(url).connect().await.err().expect("a FIN is not a SYN");
+        println!("error={}", error);
+    }
+
+    // The ephemeral undoes the passphrase mask on Act 1, and the stream ID lets anyone
+    // take the client's place at the relay.
+    #[test]
+    fn handshake_keeps_secrets_out_of_logs_and_errors() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "lnc::tests::handshake_log_probe", "--ignored", "--nocapture"])
+            .output()
+            .unwrap();
+        let printed = String::from_utf8_lossy(&out.stdout);
+        let log = String::from_utf8_lossy(&out.stderr);
+        let value = |name: &str| {
+            let line = printed.lines().find_map(|line| line.split_once(name));
+            line.unwrap_or_else(|| panic!("the probe did not print {name}: {log}")).1.trim()
+        };
+
+        assert!(!log.contains(value("ephemeral=")), "logged the unmasked ephemeral");
+        let sid = derive_stream_id(&hex::decode(TEST_ENTROPY).unwrap());
+        let sid = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &sid);
+        assert!(!log.contains(&sid), "logged the stream ID");
+        assert!(!value("error=").contains(&sid), "returned the stream ID to the caller");
     }
 }
