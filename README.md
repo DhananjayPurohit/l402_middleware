@@ -78,12 +78,14 @@ tokens that were sold without a scope or a method. Those sold before version
 2.3.8 can't be told apart and keep working for every method; to end them, change
 the root key.
 
-**Use `verify_l402_binding` where scope matters.** The older `verify_l402`
-exact-matches whatever caveat strings you hand it. It cannot evaluate
-`ExpiresAt` — it compares the string, so an expired token still matches — and it
-has no notion of realms. `verify_l402_binding` enforces scope and method by
-exact match, checks expiry against the clock, and rejects any scope or method
-predicate it was not given rather than letting it pass.
+**Use `verify_l402_binding` where scope matters.** The older `verify_l402`,
+which the Rocket middleware uses, exact-matches whatever caveat strings you hand
+it. It rejects an `ExpiresAt` that has passed, but only accepts the very same
+`ExpiresAt` that the token was sold with, so an expiry that moves with the clock
+never matches, and it has no notion of realms. `verify_l402_binding` enforces
+scope and method by exact match, checks the expiry that the token carries, and
+rejects any scope or method predicate it was not given rather than letting it
+pass.
 
 That last part is the security-critical one: a verifier that lets an unknown
 `RequestPath` or `Realm` predicate fall through to "satisfied" will accept a

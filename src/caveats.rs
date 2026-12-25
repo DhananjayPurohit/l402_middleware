@@ -174,19 +174,13 @@ impl RequestBinding {
         for caveat in self.bound_caveats() {
             verifier.satisfy_exact(caveat);
         }
-        verifier.satisfy_general(|predicate| {
-            let s = match std::str::from_utf8(predicate) {
-                Ok(s) => s,
-                Err(_) => return false,
-            };
-            if let Some(expiry) = s.strip_prefix(EXPIRY_PREFIX) {
-                return is_in_future(expiry);
-            }
+        verifier.satisfy_general(|predicate| match reserved_key(predicate) {
+            Some("ExpiresAt") => !has_expired(predicate),
             // SECURITY: scope and method predicates are exact-matched above.
-            // Falling through to `true` here would let a token minted for one
+            // Accepting one here would let a token minted for one
             // route/realm/method verify against any other — an auth bypass.
-            // The same goes for an expiry that is spelled in another way.
-            reserved_key(predicate).is_none()
+            Some(_) => false,
+            None => std::str::from_utf8(predicate).is_ok(),
         });
         verifier
     }
@@ -221,13 +215,17 @@ pub(crate) fn has_scope_and_method<C: AsRef<[u8]>>(caveats: &[C]) -> bool {
     has(&["RequestPath", "Realm"]) && has(&["RequestMethod"])
 }
 
-pub(crate) const EXPIRY_PREFIX: &str = "ExpiresAt = ";
-
-/// Whether an `ExpiresAt` value lies in the future. One that can't be read doesn't: someone
+/// Whether `caveat` is an expiry that has passed. One that can't be read counts too: someone
 /// meant to limit the token, and ignoring that would make it valid forever.
-pub(crate) fn is_in_future(expiry: &str) -> bool {
+pub(crate) fn has_expired(caveat: &[u8]) -> bool {
+    if reserved_key(caveat) != Some("ExpiresAt") {
+        return false;
+    }
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-    expiry.parse::<i64>().is_ok_and(|expiry| now <= expiry)
+    let expiry = std::str::from_utf8(caveat)
+        .ok()
+        .and_then(|caveat| caveat.strip_prefix("ExpiresAt = ")?.parse::<i64>().ok());
+    expiry.is_none_or(|expiry| now > expiry)
 }
 
 #[cfg(test)]

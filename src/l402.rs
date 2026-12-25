@@ -6,7 +6,7 @@ use hex;
 
 #[cfg(feature = "rocket")]
 use crate::l402;
-use crate::caveats::{before_scope, predicates, RequestBinding};
+use crate::caveats::{before_scope, has_expired, predicates, RequestBinding};
 use crate::macaroon_util::{signing_key, verification_keys};
 
 pub const L402_TYPE_FREE: &str = "FREE";
@@ -75,7 +75,8 @@ fn macaroon_id_matches_payment_hash(id_bytes: &[u8], payment_hash: &PaymentHash)
     }
 }
 
-/// Verify an L402 macaroon that carries exactly `caveats`, compared as text.
+/// Verify an L402 macaroon that carries exactly `caveats`, compared as text. If there is an
+/// `ExpiresAt` among them, it must not have passed.
 ///
 /// Caveats that make a token worth more have to come before its scope, as in
 /// [`RequestBinding::to_caveats`]. The holder of a token without them could add them after it.
@@ -93,6 +94,9 @@ pub fn verify_l402(
         || !before_scope(&caveats).iter().all(|required| contains(before_scope(&mac_predicates), required))
     {
         return Err("Error validating macaroon: Caveats don't match".into());
+    }
+    if caveats.iter().any(|caveat| has_expired(caveat.as_bytes())) {
+        return Err("Error validating macaroon: The token has expired".into());
     }
 
     let mut verifier = Verifier::default();
