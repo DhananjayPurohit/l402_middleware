@@ -138,6 +138,7 @@ use rocket::Request;
 use dotenv::dotenv;
 use std::env;
 use std::sync::Arc;
+use std::time::Duration;
 use reqwest::Client;
 
 use l402_middleware::{l402, lnclient, lnd, lnurl, nwc, cln, bolt12, eclair, middleware};
@@ -157,6 +158,7 @@ pub struct FiatRateConfig {
 
 impl FiatRateConfig {
      // Converts fiat amount to BTC equivalent in millisats. Customization possible for different API endpoints.
+    // Returns 0 if there is no price, and then the middleware answers with an error instead of an invoice.
     pub async fn fiat_to_btc_amount_func(&self) -> i64 {
         // Return the minimum sats if the amount is invalid.
         if self.amount <= 0.0 {
@@ -164,22 +166,32 @@ impl FiatRateConfig {
         }
 
         // API request to get BTC equivalent of the fiat amount.
+        // Every request without a token gets here, so cache the rate if you expect many.
         let url = format!(
             "https://blockchain.info/tobtc?currency={}&value={}",
             self.currency, self.amount
         );
 
-        match Client::new().get(&url).send().await {
-            Ok(res) => {
-                let body = res.text().await.unwrap_or_else(|_| MIN_SATS_TO_BE_PAID.to_string());
-                match body.parse::<f64>() {
-                    Ok(amount_in_btc) => ((SATS_PER_BTC as f64 * amount_in_btc) * MSAT_PER_SAT as f64) as i64,
-                    Err(_) => MIN_SATS_TO_BE_PAID * MSAT_PER_SAT,
-                }
+        match fetch(&url).await {
+            Ok(body) => btc_to_msat(&body).unwrap_or(0),
+            Err(error) => {
+                eprintln!("Exchange rate lookup failed: {}", error);
+                0
             }
-            Err(_) => MIN_SATS_TO_BE_PAID * MSAT_PER_SAT,
         }
     }
+}
+
+async fn fetch(url: &str) -> reqwest::Result<String> {
+    let client = Client::builder().timeout(Duration::from_secs(10)).build()?;
+    client.get(url).send().await?.error_for_status()?.text().await
+}
+
+// The amount in millisats, or None if the API sent anything but a positive number.
+fn btc_to_msat(amount_in_btc: &str) -> Option<i64> {
+    let amount: f64 = amount_in_btc.trim().parse().ok()?;
+    let msat = (amount * SATS_PER_BTC as f64 * MSAT_PER_SAT as f64).round();
+    (msat.is_finite() && msat > 0.0).then_some(msat as i64)
 }
 
 // Caveats the macaroon will carry. Customize as authentication needs require —

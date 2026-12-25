@@ -15,6 +15,8 @@ use crate::l402;
 use crate::lnclient;
 use crate::macaroon_util::{get_macaroon_as_string, signing_key};
 
+/// The price of a request in millisats. 0 or less means that there is none right now, e.g.
+/// because an exchange rate is missing. The request then gets an error instead of an invoice.
 type AmountFunc = Arc<dyn Fn(&Request<'_>) -> Pin<Box<dyn Future<Output = i64> + Send>> + Send + Sync>;
 
 type CaveatFunc = Arc<dyn Fn(&Request<'_>) -> Vec<String> + Send + Sync>;
@@ -48,19 +50,25 @@ impl L402Middleware {
     }
 
     pub async fn set_l402_header(&self, request: &mut Request<'_>, caveats: Vec<String>) {
-        // Don't take money for a token that is never accepted
-        if let Some(expiry) = caveats.iter().find(|caveat| has_expired(caveat.as_bytes())) {
+        let refuse = |request: &mut Request<'_>, error: String| {
             request.local_cache(|| l402::L402Info {
                 l402_type: l402::L402_TYPE_ERROR.to_string(),
-                error: Some(format!("`{}` has passed, or isn't a Unix time in seconds", expiry)),
+                error: Some(error),
                 preimage: None,
                 payment_hash: None,
                 auth_header: None,
             });
-            return;
+        };
+        // Don't take money for a token that is never accepted
+        if let Some(expiry) = caveats.iter().find(|caveat| has_expired(caveat.as_bytes())) {
+            return refuse(request, format!("`{}` has passed, or isn't a Unix time in seconds", expiry));
         }
 
         let value_msat = (self.amount_func)(request).await;
+        // An invoice for 0 leaves the amount to the payer
+        if value_msat <= 0 {
+            return refuse(request, "There is no price for this request at the moment".to_string());
+        }
         let ln_invoice = lnrpc::Invoice {
             value_msat: value_msat,
             memo: l402::L402_HEADER.to_string(),
@@ -270,6 +278,14 @@ mod tests {
         }
         let l402_type = request.dispatch().await.into_string().await.unwrap();
         (l402_type, invoices.load(Ordering::SeqCst))
+    }
+
+    #[rocket::async_test]
+    async fn nothing_is_sold_without_a_price() {
+        let caveats = RequestBinding::path("/", "GET").to_caveats();
+        for (price, invoices) in [(1, 1), (0, 0), (-1, 0)] {
+            assert_eq!(get(price, &caveats, false).await, (l402::L402_TYPE_ERROR.to_string(), invoices));
+        }
     }
 
     #[rocket::async_test]
