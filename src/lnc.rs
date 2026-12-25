@@ -1140,6 +1140,12 @@ const GBN_TRUE: u8 = 0x01;
 const GBN_FALSE: u8 = 0x00;
 const GBN_N: u8 = 20; // Default window size
 
+/// Largest message to put together from GoBN packets: a MsgData header (5 bytes) around
+/// one Noise frame (18-byte length header, up to 65535 bytes of data, 16-byte MAC).
+/// Nothing is authenticated until the message is complete, so the relay could
+/// otherwise make this buffer grow without end.
+const MAX_MSGDATA_SIZE: usize = 5 + 18 + 65535 + 16;
+
 /// Helper functions for GoBN message serialization (matching Go reference implementation)
 fn create_gbn_syn(n: u8) -> Vec<u8> {
     vec![GBN_MSG_SYN, n]
@@ -1294,6 +1300,20 @@ impl GoBNConnection {
         Ok(())
     }
     
+    /// Add a packet's payload to the message being put together.
+    fn buffer_chunk(&mut self, payload: &[u8]) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let size = self.recv_buffer.len() + payload.len();
+        if size > MAX_MSGDATA_SIZE {
+            self.recv_buffer = Vec::new();
+            return Err(format!(
+                "Incoming message is too large: {} bytes or more (limit {})",
+                size, MAX_MSGDATA_SIZE
+            ).into());
+        }
+        self.recv_buffer.extend_from_slice(payload);
+        Ok(())
+    }
+
     pub async fn read_msg(&mut self) -> Result<Vec<u8>, Box<dyn Error + Send + Sync>> {
         use futures_util::StreamExt;
         
@@ -1440,7 +1460,7 @@ impl GoBNConnection {
                                         eprintln!("✅ Accepting DATA packet with matching sequence number (seq={})", seq);
                                         
                                         // Append payload to reassembly buffer FIRST
-                                        self.recv_buffer.extend_from_slice(payload);
+                                        self.buffer_chunk(payload)?;
                                         
                                         // Send ACK immediately - CRITICAL for GoBN protocol
                                         let ack_packet = create_gbn_ack(seq);
@@ -1570,7 +1590,7 @@ impl GoBNConnection {
                                 continue;
                             }
                             
-                            self.recv_buffer.extend_from_slice(payload);
+                            self.buffer_chunk(payload)?;
                             
                              // Send ACK immediately
                             let ack_packet = create_gbn_ack(seq);
@@ -2874,5 +2894,38 @@ mod tests {
         let sid = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &sid);
         assert!(!log.contains(&sid), "logged the stream ID");
         assert!(!value("error=").contains(&sid), "returned the stream ID to the caller");
+    }
+
+    #[tokio::test]
+    async fn read_msg_limits_the_size_of_a_message() {
+        // The largest frame a node may send, and one byte more.
+        for (size, accepted) in [(MAX_MSGDATA_SIZE, true), (MAX_MSGDATA_SIZE + 1, false)] {
+            let (listener, url) = bind_relay().await;
+            tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                let mut message = vec![0u8; size];
+                message[1..5].copy_from_slice(&((size - 5) as u32).to_be_bytes());
+                let chunks: Vec<&[u8]> = message.chunks(32 * 1024).collect();
+                for (i, chunk) in chunks.iter().enumerate() {
+                    let last = i == chunks.len() - 1;
+                    let packet = create_gbn_data_packet(i as u8, last, false, chunk);
+                    if ws.send(Message::Binary(packet)).await.is_err() {
+                        return; // the client hung up
+                    }
+                }
+                while let Some(Ok(_)) = ws.next().await {}
+            });
+
+            let (ws, _) = connect_async(url.as_str()).await.unwrap();
+            let (write, read) = ws.split();
+            let mut gobn = GoBNConnection::new(write, read, String::new());
+            let message = gobn.read_msg().await.map(|message| message.len());
+            if accepted {
+                assert_eq!(message.unwrap(), size - 5);
+            } else {
+                assert!(message.is_err(), "accepted a message of {size} bytes");
+            }
+        }
     }
 }
