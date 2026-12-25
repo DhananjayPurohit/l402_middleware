@@ -401,6 +401,13 @@ pub fn parse_pairing_phrase_from_entropy(entropy_hex: &str) -> Result<LNCPairing
     })
 }
 
+/// How long to try for a session, retries included. A node only accepts a new session
+/// after it noticed that the old one is gone, which can take it about 13 seconds.
+const CONNECT_DEADLINE: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 60 });
+
+/// How long to wait for an answer to a GoBN SYN before sending it again.
+const SYN_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// How many times lightning-node-connect uses a transport key before replacing it.
 const KEY_ROTATION_INTERVAL: u64 = 1000;
 
@@ -641,6 +648,13 @@ impl LNCMailbox {
     }
     
     pub async fn connect_to_mailbox(&mut self) -> Result<Arc<Mutex<MailboxConnection>>, Box<dyn Error + Send + Sync>> {
+        // The relay answers for the node and may never do so, at any step of the way.
+        tokio::time::timeout(CONNECT_DEADLINE, self.connect_with_retries())
+            .await
+            .map_err(|_| format!("No LNC session after {} seconds", CONNECT_DEADLINE.as_secs()))?
+    }
+    
+    async fn connect_with_retries(&mut self) -> Result<Arc<Mutex<MailboxConnection>>, Box<dyn Error + Send + Sync>> {
         let receive_sid = self.get_receive_sid();
         let send_sid = self.get_send_sid();
         
@@ -747,7 +761,7 @@ impl LNCMailbox {
         
         eprintln!("📤 Sending GoBN SYN to server (client→server stream)");
         eprintln!("   Stream ID: {} bytes", send_sid.len());
-        if let Err(e) = send_write.send(Message::Text(syn_msg)).await {
+        if let Err(e) = send_write.send(Message::Text(syn_msg.clone())).await {
             let _ = send_write.close().await;
             return Err(format!("Failed to send GoBN SYN: {}", e).into());
         }
@@ -790,7 +804,13 @@ impl LNCMailbox {
         
         // Retry reading SYN up to 10 times with reconnection on "stream not found"
         for retry_attempt in 0..10 {
-            let response = recv_read.next().await;
+            let Ok(response) = tokio::time::timeout(SYN_TIMEOUT, recv_read.next()).await else {
+                // The node may have missed the SYN. It expects to get it again.
+                eprintln!("⏳ No SYN from server yet, sending ours again...");
+                send_write.send(Message::Text(syn_msg.clone())).await
+                    .map_err(|e| format!("Failed to resend GoBN SYN: {}", e))?;
+                continue;
+            };
             
             match response {
                 Some(Ok(Message::Text(text))) => {
@@ -907,7 +927,7 @@ impl LNCMailbox {
         }
         
         if !syn_received {
-            return Err("Failed to receive SYN from server after retries".into());
+            return Err("timeout waiting for SYN from server".into());
         }
         
         let response = response_opt.unwrap();
@@ -2967,5 +2987,19 @@ mod tests {
             assert!(error.contains("Incomplete message"), "{error}");
             assert_eq!(client.decrypt(&frame).unwrap(), b"hello", "message {i}");
         }
+    }
+    #[tokio::test]
+    async fn connecting_gives_up_on_a_silent_relay() {
+        let (listener, url) = bind_relay().await;
+        tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((tcp, _)) = listener.accept().await {
+                open.push(tokio_tungstenite::accept_async(tcp).await.unwrap());
+            }
+        });
+        let connecting = async { test_mailbox(url).connect().await.map(|_| ()) };
+        let outcome = tokio::time::timeout(CONNECT_DEADLINE * 5, connecting).await;
+        let error = outcome.expect("still waiting for the relay").unwrap_err();
+        assert!(error.to_string().contains("No LNC session"), "{error}");
     }
 }
