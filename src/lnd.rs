@@ -9,7 +9,7 @@ use tonic::metadata::MetadataValue;
 use tonic::{Request, service::interceptor::InterceptedService};
 use hyper_util::rt::TokioIo;
 use openssl::ssl::{Ssl, SslContext, SslMethod, SslVerifyMode};
-use openssl::x509::X509;
+use openssl::x509::{X509, X509VerifyResult};
 use hex;
 
 
@@ -153,23 +153,91 @@ impl Clone for LNDConnectionType {
     }
 }
 
-// ---- Helper: build an OpenSSL TLS context from a PEM cert file -------------------------
+// ---- Helper: TLS settings from a PEM cert file -----------------------------------------
 
-fn build_ssl_context(cert_file: &str) -> Result<SslContext, Box<dyn Error + Send + Sync>> {
-    let cert_data = std::fs::read(cert_file)
-        .map_err(|e| format!("Failed to read cert file: {}", e))?;
-    let cert = X509::from_pem(&cert_data)
-        .map_err(|e| format!("Failed to parse cert: {}", e))?;
-    let mut ctx = SslContext::builder(SslMethod::tls_client())
-        .map_err(|e| format!("Failed to create SSL context: {}", e))?;
-    ctx.set_verify(SslVerifyMode::PEER);
-    let mut store = openssl::x509::store::X509StoreBuilder::new()
-        .map_err(|e| format!("Failed to create cert store: {}", e))?;
-    store.add_cert(cert)
-        .map_err(|e| format!("Failed to add cert: {}", e))?;
-    ctx.set_verify_cert_store(store.build())
-        .map_err(|e| format!("Failed to set cert store: {}", e))?;
-    Ok(ctx.build())
+/// Verify errors from openssl/x509_vfy.h that the openssl crate has no names for.
+const X509_V_ERR_HOSTNAME_MISMATCH: i32 = 62;
+const X509_V_ERR_IP_ADDRESS_MISMATCH: i32 = 64;
+
+/// How to recognize the node: by the certificate the operator configured.
+struct NodeTls {
+    context: SslContext,
+    certificate: X509,
+}
+
+impl NodeTls {
+    fn load(cert_file: &str) -> Result<Self, Box<dyn Error + Send + Sync>> {
+        let cert_data = std::fs::read(cert_file)
+            .map_err(|e| format!("Failed to read cert file: {}", e))?;
+        let certificate = X509::from_pem(&cert_data)
+            .map_err(|e| format!("Failed to parse cert: {}", e))?;
+        Self::new(certificate)
+    }
+
+    fn new(certificate: X509) -> Result<Self, Box<dyn Error + Send + Sync>> {
+        let mut context = SslContext::builder(SslMethod::tls_client())
+            .map_err(|e| format!("Failed to create SSL context: {}", e))?;
+        let mut store = openssl::x509::store::X509StoreBuilder::new()
+            .map_err(|e| format!("Failed to create cert store: {}", e))?;
+        store.add_cert(certificate.clone())
+            .map_err(|e| format!("Failed to add cert: {}", e))?;
+        context.set_verify_cert_store(store.build())
+            .map_err(|e| format!("Failed to set cert store: {}", e))?;
+        Ok(Self { context: context.build(), certificate })
+    }
+
+    /// TLS for one connection to `host`, which the node's certificate has to be issued for.
+    ///
+    /// The configured certificate itself is accepted for any host. lnd signs its own, and it
+    /// is often reached at an address that isn't in there, such as an onion address.
+    fn session(&self, host: &str) -> Result<Ssl, openssl::error::ErrorStack> {
+        let mut ssl = Ssl::new(&self.context)?;
+        ssl.set_hostname(host)?;
+        match host.parse() {
+            Ok(ip) => ssl.param_mut().set_ip(ip)?,
+            Err(_) => ssl.param_mut().set_host(host)?,
+        }
+        let configured = self.certificate.clone();
+        ssl.set_verify_callback(SslVerifyMode::PEER, move |valid, check| {
+            let wrong_host = matches!(
+                check.error().as_raw(),
+                X509_V_ERR_HOSTNAME_MISMATCH | X509_V_ERR_IP_ADDRESS_MISMATCH
+            );
+            let accepted = wrong_host
+                && check.current_cert().is_some_and(|cert| *cert == *configured);
+            if accepted {
+                check.set_error(X509VerifyResult::OK);
+            }
+            valid || accepted
+        });
+        Ok(ssl)
+    }
+
+    /// The TLS handshake over `stream` with the node at `host`.
+    async fn connect<S>(&self, host: &str, stream: S) -> std::io::Result<SslStream<S>>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        let mut tls = SslStream::new(self.session(host)?, stream)?;
+        let done = Pin::new(&mut tls).connect().await;
+        done.map_err(|error| match tls.ssl().verify_result() {
+            X509VerifyResult::OK => std::io::Error::other(error),
+            // OpenSSL's own error doesn't say why.
+            reason => std::io::Error::other(format!("node certificate refused: {}", reason)),
+        })?;
+        Ok(tls)
+    }
+}
+
+/// What led to `error`. tonic's own text is just "transport error".
+fn root_cause(error: &dyn Error) -> String {
+    let mut cause = error.to_string();
+    let mut next = error.source();
+    while let Some(error) = next {
+        cause = error.to_string();
+        next = error.source();
+    }
+    cause
 }
 
 // ---- Helper: build LightningClient from a Channel + macaroon ---------------------------
@@ -258,26 +326,19 @@ impl LNDWrapper {
         port: u32,
         cert_file: String,
     ) -> Result<Channel, Box<dyn Error + Send + Sync>> {
-        let ssl_context = Arc::new(build_ssl_context(&cert_file)?);
+        let node_tls = Arc::new(NodeTls::load(&cert_file)?);
         let target_host = host.clone();
         let connector = tower::service_fn(move |_uri: http::Uri| {
             let host = target_host.clone();
             let port = port;
-            let ctx = Arc::clone(&ssl_context);
+            let node_tls = Arc::clone(&node_tls);
             async move {
                 let target = format!("{}:{}", host, port);
                 timeout(CONNECT_TIMEOUT, async {
                     let tcp = tokio::net::TcpStream::connect(&target)
                         .await
                         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-                    let mut ssl = Ssl::new(ctx.as_ref())
-                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-                    ssl.set_hostname(&host)
-                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-                    let mut tls = SslStream::new(ssl, tcp)
-                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-                    Pin::new(&mut tls).connect().await
-                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+                    let tls = node_tls.connect(&host, tcp).await?;
                     Ok::<_, std::io::Error>(TokioIo::new(Box::pin(TlsStreamWrapper(tls)) as Pin<Box<dyn AsyncReadWrite + Send>>))
                 })
                 .await
@@ -293,7 +354,7 @@ impl LNDWrapper {
             .map_err(|e| format!("Invalid endpoint: {}", e))?
             .connect_with_connector(connector)
             .await
-            .map_err(|e| format!("Failed to connect to LND: {}", e))?;
+            .map_err(|e| format!("Failed to connect to LND: {}", root_cause(&e)))?;
         Ok(channel)
     }
 
@@ -322,12 +383,12 @@ impl LNDWrapper {
             Err(_) => return Err(format!("SOCKS5 proxy at {}:{} not responding", proxy_host, proxy_port).into()),
         }
 
-        let ssl_context = Arc::new(build_ssl_context(&cert_file)?);
+        let node_tls = Arc::new(NodeTls::load(&cert_file)?);
         let target_host = host.clone();
         let connector = tower::service_fn(move |_uri: http::Uri| {
             let host = target_host.clone();
             let port = port;
-            let ctx = Arc::clone(&ssl_context);
+            let node_tls = Arc::clone(&node_tls);
             let proxy_host = proxy_host.clone();
             let proxy_port = proxy_port;
             async move {
@@ -340,22 +401,15 @@ impl LNDWrapper {
                     .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "SOCKS5 timed out"))?
                     .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
                 let tcp = socks_stream.into_inner();
-                let mut ssl = Ssl::new(ctx.as_ref())
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-                ssl.set_hostname(&host)
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
-                let mut tls = SslStream::new(ssl, tcp)
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
                 // Same 30s as the proxy leg above: Tor is slow, but not endless.
-                timeout(Duration::from_secs(30), Pin::new(&mut tls).connect())
+                let tls = timeout(Duration::from_secs(30), node_tls.connect(&host, tcp))
                     .await
                     .map_err(|_| {
                         std::io::Error::new(
                             std::io::ErrorKind::TimedOut,
                             "TLS handshake through SOCKS5 timed out",
                         )
-                    })?
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+                    })??;
                 Ok::<_, std::io::Error>(TokioIo::new(Box::pin(TlsStreamWrapper(tls)) as Pin<Box<dyn AsyncReadWrite + Send>>))
             }
         });
@@ -363,7 +417,7 @@ impl LNDWrapper {
             .map_err(|e| format!("Invalid endpoint: {}", e))?
             .connect_with_connector(connector)
             .await
-            .map_err(|e| format!("Failed to connect through SOCKS5: {}", e))?;
+            .map_err(|e| format!("Failed to connect through SOCKS5: {}", root_cause(&e)))?;
         Ok(channel)
     }
 
@@ -716,5 +770,100 @@ mod lnc_tests {
         // This one tries to connect, which the silent relay doesn't answer either.
         let next = add_invoice().await;
         assert!(next.contains("No LNC session"), "{next}");
+    }
+}
+
+#[cfg(test)]
+mod tls_tests {
+    use super::*;
+    use openssl::{asn1::Asn1Time, bn::BigNum, hash::MessageDigest, pkey::{PKey, Private}, rsa::Rsa};
+    use openssl::x509::{extension::{BasicConstraints, SubjectAlternativeName}, X509Name};
+
+    type Identity = (X509, PKey<Private>);
+
+    /// A certificate for `hosts`, signed by `issuer` or by itself.
+    fn certificate(name: &str, hosts: &[&str], issuer: Option<&Identity>) -> Identity {
+        let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+        let mut subject = X509Name::builder().unwrap();
+        subject.append_entry_by_text("CN", name).unwrap();
+        let subject = subject.build();
+        let mut cert = X509::builder().unwrap();
+        cert.set_version(2).unwrap();
+        cert.set_serial_number(&BigNum::from_u32(1).unwrap().to_asn1_integer().unwrap()).unwrap();
+        cert.set_subject_name(&subject).unwrap();
+        cert.set_issuer_name(issuer.map_or(&subject, |(ca, _)| ca.subject_name())).unwrap();
+        cert.set_not_before(&Asn1Time::days_from_now(0).unwrap()).unwrap();
+        cert.set_not_after(&Asn1Time::days_from_now(1).unwrap()).unwrap();
+        cert.set_pubkey(&key).unwrap();
+        if issuer.is_none() {
+            cert.append_extension(BasicConstraints::new().critical().ca().build().unwrap()).unwrap();
+        }
+        if !hosts.is_empty() {
+            let mut names = SubjectAlternativeName::new();
+            for host in hosts {
+                if host.parse::<std::net::IpAddr>().is_ok() { names.ip(host) } else { names.dns(host) };
+            }
+            let names = names.build(&cert.x509v3_context(issuer.map(|(ca, _)| &**ca), None)).unwrap();
+            cert.append_extension(names).unwrap();
+        }
+        cert.sign(issuer.map_or(&key, |(_, key)| key), MessageDigest::sha256()).unwrap();
+        (cert.build(), key)
+    }
+
+    /// The node's side of a TLS handshake.
+    async fn serve(stream: impl AsyncRead + AsyncWrite + Unpin, node: Identity) {
+        let mut context = SslContext::builder(SslMethod::tls_server()).unwrap();
+        context.set_certificate(&node.0).unwrap();
+        context.set_private_key(&node.1).unwrap();
+        let mut tls = SslStream::new(Ssl::new(&context.build()).unwrap(), stream).unwrap();
+        let _ = Pin::new(&mut tls).accept().await;
+    }
+
+    /// Whether a client that has `configured` accepts a node at `host` that presents `node`.
+    async fn accepts(configured: &Identity, host: &str, node: &Identity) -> bool {
+        let (client, server) = tokio::io::duplex(16 * 1024);
+        tokio::spawn(serve(server, node.clone()));
+        let tls = NodeTls::new(configured.0.clone()).unwrap().connect(host, client).await;
+        tls.is_ok_and(|tls| tls.ssl().verify_result() == X509VerifyResult::OK)
+    }
+
+    #[tokio::test]
+    async fn node_certificate_has_to_match_the_address() {
+        let ca = certificate("Example CA", &[], None);
+        let node = certificate("node", &["lnd.example.com", "10.0.0.5"], Some(&ca));
+        assert!(accepts(&ca, "lnd.example.com", &node).await);
+        assert!(accepts(&ca, "10.0.0.5", &node).await);
+        assert!(!accepts(&ca, "other.example.com", &node).await);
+        assert!(!accepts(&ca, "10.0.0.6", &node).await);
+    }
+
+    #[tokio::test]
+    async fn configured_certificate_is_accepted_at_any_address() {
+        let node = certificate("lnd autogenerated cert", &["localhost", "127.0.0.1"], None);
+        for host in ["localhost", "127.0.0.1", "0.0.0.0", "abcdef.onion"] {
+            assert!(accepts(&node, host, &node).await, "{host}");
+        }
+        // The exception is for this one certificate, not for others it has signed.
+        let other = certificate("other", &["other.example.com"], Some(&node));
+        assert!(!accepts(&node, "abcdef.onion", &other).await);
+        let stranger = certificate("lnd autogenerated cert", &["localhost"], None);
+        assert!(!accepts(&node, "localhost", &stranger).await);
+    }
+
+    #[tokio::test]
+    async fn error_says_that_the_certificate_does_not_match() {
+        let ca = certificate("Example CA", &[], None);
+        let node = certificate("node", &["lnd.example.com"], Some(&ca));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port().into();
+        tokio::spawn(async move { serve(listener.accept().await.unwrap().0, node).await });
+
+        let ca_file = std::env::temp_dir().join(format!("l402-{}.pem", uuid::Uuid::new_v4()));
+        std::fs::write(&ca_file, ca.0.to_pem().unwrap()).unwrap();
+        let path = ca_file.to_str().unwrap().to_string();
+        let result = LNDWrapper::connect_channel_direct("127.0.0.1".to_string(), port, path).await;
+        std::fs::remove_file(&ca_file).unwrap();
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("node certificate refused: IP address mismatch"), "{error}");
     }
 }
