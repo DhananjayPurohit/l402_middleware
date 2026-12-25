@@ -40,6 +40,18 @@ impl NWCWrapper {
     }
 }
 
+/// Whether the wallet says that an invoice is paid.
+///
+/// Settlement comes from the wallet's status, never from the presence of a preimage: the
+/// wallet minted this invoice, so it has known the preimage since before anyone paid it. The
+/// time only counts without a state, and some wallets send 0 until the invoice is paid.
+fn is_settled(state: Option<TransactionState>, settled_at: Option<Timestamp>) -> bool {
+    match state {
+        Some(state) => state == TransactionState::Settled,
+        None => settled_at.is_some_and(|time| !time.is_zero()),
+    }
+}
+
 impl lnclient::LNClient for NWCWrapper {
     fn add_invoice(
         &self,
@@ -59,7 +71,7 @@ impl lnclient::LNClient for NWCWrapper {
             let client = client.lock().await;
 
             let params = MakeInvoiceRequest {
-                amount: invoice.value_msat as u64,
+                amount: u64::try_from(invoice.value_msat)?,
                 description: None,
                 description_hash: None,
                 expiry: None,
@@ -123,10 +135,7 @@ impl lnclient::LNClient for NWCWrapper {
                 .await
                 .map_err(|e| format!("NWC lookup_invoice failed: {:?}", e))?;
 
-            // Settlement comes from the wallet's status, never from the presence
-            // of a preimage: the wallet minted this invoice, so it has known the
-            // preimage since before anyone paid it.
-            if res.state != Some(TransactionState::Settled) && res.settled_at.is_none() {
+            if !is_settled(res.state, res.settled_at) {
                 return Ok(None);
             }
 
@@ -139,5 +148,29 @@ impl lnclient::LNClient for NWCWrapper {
                 None => Err("NWC invoice settled but preimage missing".into()),
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn state_decides_whether_an_invoice_is_paid() {
+        // As the wallet sends it
+        for (status, paid) in [
+            (r#""state": "settled", "settled_at": 1700000000"#, true),
+            (r#""state": "settled""#, true),
+            (r#""settled_at": 1700000000"#, true),
+            (r#""state": "pending", "settled_at": 1700000000"#, false),
+            (r#""state": "expired", "settled_at": 0"#, false),
+            (r#""state": "accepted""#, false),
+            (r#""settled_at": 0"#, false),
+            (r#""preimage": "00""#, false),
+        ] {
+            let reply = format!(r#"{{{status}, "payment_hash": "00", "created_at": 1700000000}}"#);
+            let reply: LookupInvoiceResponse = serde_json::from_str(&reply).unwrap();
+            assert_eq!(is_settled(reply.state, reply.settled_at), paid, "{status}");
+        }
     }
 }
