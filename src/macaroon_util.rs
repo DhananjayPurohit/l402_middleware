@@ -1,6 +1,7 @@
 use hkdf::Hkdf;
 use libmacaroon::{Format, Macaroon, MacaroonKey};
 use lightning::types::payment::{PaymentHash};
+use rand::{rngs::OsRng, RngCore};
 use sha2::Sha256;
 use crate::caveats::has_scope_and_method;
 use crate::l402;
@@ -46,6 +47,11 @@ pub(crate) fn verification_keys<C: AsRef<[u8]>>(root_key: &[u8], caveats: &[C]) 
 
 /// Mint a token for `payment_hash`, signed with `root_key`.
 ///
+/// It has the format of the [L402 spec], because Lightning Labs' clients refuse any other. Its
+/// identifier is version 0, the payment hash and 32 random bytes.
+///
+/// [L402 spec]: https://github.com/lightninglabs/L402/blob/master/macaroon-spec.md
+///
 /// Whoever knows or guesses the root key can make tokens without paying, so use at least 32
 /// random bytes. A blank one is an error.
 ///
@@ -59,17 +65,17 @@ pub fn get_macaroon_as_string(
 ) -> Result<String, Box<dyn std::error::Error>> {
     let key = signing_key(&root_key, &caveats)?;
 
-    let mut mac = Macaroon::create(Some(l402::L402_HEADER), &key, payment_hash.0)?;
+    let mut identifier = [0u8; 66];
+    identifier[2..34].copy_from_slice(&payment_hash.0);
+    OsRng.try_fill_bytes(&mut identifier[34..])?;
+    let mut mac = Macaroon::create(Some(l402::L402_HEADER), &key, identifier)?;
 
     for caveat in caveats {
         mac.add_first_party_caveat(caveat)?;
     }
 
-    // V1 length-prefixes each packet with 4 hex digits, so a caveat over 65535
-    // bytes fails to serialize.
-    let macaroon_string = mac.serialize(Format::V1)?;
-
-    Ok(macaroon_string)
+    // The spec wants the standard base64 alphabet, but this is the URL-safe one.
+    Ok(mac.serialize(Format::V2)?.replace('-', "+").replace('_', "/"))
 }
 
 #[cfg(test)]
@@ -77,15 +83,22 @@ mod tests {
     use super::get_macaroon_as_string;
     use crate::caveats::RequestBinding;
     use crate::l402::{verify_l402, verify_l402_binding, verify_l402_with_verifier};
-    use crate::utils::parse_l402_header;
+    use crate::utils::{get_macaroon_from_string, parse_l402_header};
+    use base64::{engine::general_purpose::STANDARD, Engine};
     use libmacaroon::{Macaroon, MacaroonKey};
     use lightning::types::payment::{PaymentHash, PaymentPreimage};
+    use std::collections::HashSet;
 
-    // Tokens minted by macaroon 0.3.0, which the macaroon spec also yields (V1,
-    // `macaroons-key-generator` key, HMAC-SHA256 chain). Issued tokens without
-    // `ExpiresAt` never expire, so every macaroon backend must keep these exact.
+    // The first is by Lightning Labs' own server, Aperture 0.4.2. The others are in the format of
+    // versions before 2.4.0. Tokens without `ExpiresAt` never expire, so all of them must stay valid.
     fn golden() -> Vec<(Vec<u8>, PaymentPreimage, RequestBinding, &'static str)> {
         vec![
+            (
+                b"ngx_l402 golden vector root key!".to_vec(),
+                PaymentPreimage([0x11; 32]),
+                RequestBinding::path("/protected", "GET"),
+                "AgEETDQwMgJCAAAC1EmjH7smfI81Lplop54+X8lcG76qUC/WRU695aS+3CIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiAAIYUmVxdWVzdFBhdGggPSAvcHJvdGVjdGVkAAITUmVxdWVzdE1ldGhvZCA9IEdFVAAABiAGL5XyGr3Cr9v3ybRkfUh+sWTitVecNv1WRUX64aiKqA==",
+            ),
             (
                 vec![1, 2, 3, 4],
                 PaymentPreimage([7; 32]),
@@ -133,26 +146,34 @@ mod tests {
     }
 
     #[test]
-    fn mints_the_golden_tokens() {
-        for (root_key, preimage, binding, token) in golden() {
-            let minted =
-                get_macaroon_as_string(PaymentHash::from(preimage), binding.to_caveats(), root_key)
-                    .unwrap();
-            assert_eq!(minted, token);
-        }
+    fn minted_tokens_follow_the_l402_spec() {
+        let payment_hash = PaymentHash::from(PaymentPreimage([7; 32]));
+        let caveats = RequestBinding::path("/a", "GET").to_caveats();
+        let token_ids: HashSet<_> = (0..8)
+            .map(|_| {
+                let token = get_macaroon_as_string(payment_hash, caveats.clone(), vec![1, 2, 3, 4]).unwrap();
+                // A V2 macaroon starts with this byte.
+                assert_eq!(STANDARD.decode(&token).unwrap()[0], 2);
+                let mac = get_macaroon_from_string(token).unwrap();
+                let (known, token_id) = mac.identifier().split_at(34);
+                assert_eq!(known, [&[0, 0], &payment_hash.0[..]].concat());
+                <[u8; 32]>::try_from(token_id).unwrap()
+            })
+            .collect();
+        assert_eq!(token_ids.len(), 8);
     }
 
     // Computed from the macaroon and HKDF specs. A later version has to use the same key for
     // these tokens, or the ones already sold stop working.
     #[test]
-    fn mints_the_golden_token_without_a_method() {
+    fn verifies_the_golden_token_without_a_method() {
         let caveats = vec!["RequestPath = /a".to_string(), "Tier = gold".to_string()];
         let root_key = b"ngx_l402 golden vector root key!".to_vec();
-        let payment_hash = PaymentHash::from(PaymentPreimage([0x11; 32]));
-        assert_eq!(
-            get_macaroon_as_string(payment_hash, caveats, root_key).unwrap(),
-            "MDAxMmxvY2F0aW9uIEw0MDIKMDAzMGlkZW50aWZpZXIgAtRJox-7JnyPNS6ZaKeePl_JXBu-qlAv1kVOveWkvtwKMDAxOWNpZCBSZXF1ZXN0UGF0aCA9IC9hCjAwMTRjaWQgVGllciA9IGdvbGQKMDAyZnNpZ25hdHVyZSAZEOPdQCuRliPG-sEfEkuYT1lHKZIBBzudjq14xpbs0Qo=",
-        );
+        let mac = get_macaroon_from_string(
+            "MDAxMmxvY2F0aW9uIEw0MDIKMDAzMGlkZW50aWZpZXIgAtRJox-7JnyPNS6ZaKeePl_JXBu-qlAv1kVOveWkvtwKMDAxOWNpZCBSZXF1ZXN0UGF0aCA9IC9hCjAwMTRjaWQgVGllciA9IGdvbGQKMDAyZnNpZ25hdHVyZSAZEOPdQCuRliPG-sEfEkuYT1lHKZIBBzudjq14xpbs0Qo=".to_string(),
+        )
+        .unwrap();
+        assert!(verify_l402(&mac, caveats, root_key, PaymentPreimage([0x11; 32])).is_ok());
     }
 
     #[test]

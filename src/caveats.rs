@@ -362,6 +362,19 @@ mod tests {
     }
 
     #[test]
+    fn token_that_carries_its_preimage_works() {
+        let binding = RequestBinding::path("/a", "GET");
+        for sold in [binding.to_caveats(), vec!["RequestPath = /a".to_string()]] {
+            let (mac, preimage) = mint(sold.clone());
+            for (carried, valid) in [(hex::encode(preimage.0), true), ("00".repeat(32), false)] {
+                let mac = append(mac.clone(), &format!("preimage={carried}"));
+                let result = verify_l402(&mac, sold.clone(), ROOT_KEY.to_vec(), preimage);
+                assert_eq!(result.is_ok(), valid, "{sold:?}");
+            }
+        }
+    }
+
+    #[test]
     fn expired_token_rejected() {
         let past = 1_000_000_000i64; // 2001 — safely in the past
         let (mac, preimage) = mint(

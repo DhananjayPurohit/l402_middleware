@@ -22,7 +22,7 @@ Settlement lookup is available on LND, CLN, BOLT12, and Eclair, and on NWC where
 | **Header**            | **Description**                                                                                            | **Usage**                                                                                                  | **Example**                                                                                                                                   |
 |-----------------------|------------------------------------------------------------------------------------------------------------|------------------------------------------------------------------------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------|
 | **Accept-Authenticate** | Sent by the client to show interest in using L402 for authentication. | Used when the client wants to explore authentication options under L402. | `Accept-Authenticate: L402` |
-| **WWW-Authenticate**   | Sent by the server to request L402 authentication, providing a macaroon and a payment invoice.             | Used when the client must pay or authenticate to access a resource.                                         | `WWW-Authenticate: L402 macaroon="MDAxM...", invoice="lnbc1..."`                                                                              |
+| **WWW-Authenticate**   | Sent by the server to request L402 authentication, providing a macaroon and a payment invoice.             | Used when the client must pay or authenticate to access a resource.                                         | `WWW-Authenticate: L402 macaroon="AgEET...", invoice="lnbc1..."`                                                                              |
 | **Authorization**      | Sent by the client to provide the macaroon and preimage (proof of payment) to access the resource.         | Used by the client after payment or authentication to prove access rights.                                  | `Authorization: L402 <macaroon>:<preimage>`                                                                                                  |
 
 
@@ -108,24 +108,32 @@ outside the `Verifier`, so code that builds its own verifier from
 Add the crate to your `Cargo.toml`:
 ```toml
 [dependencies]
-l402_middleware = "2.3.8"
+l402_middleware = "2.4.0"
 ```
 
 By using the no-accept-authenticate-required feature, the check for the Accept-Authenticate header can be bypassed, allowing L402 to be treated as the default authentication option.
 ```toml
 [dependencies]
-l402_middleware = { version = "2.3.8", features = ["no-accept-authenticate-required"] }
+l402_middleware = { version = "2.4.0", features = ["no-accept-authenticate-required"] }
 ```
 
 The Rocket integration (Fairing, request guards, demo server) is behind the `rocket` feature, which is on by default. Library consumers that only call the handler functions (e.g. ngx_l402) can disable default features to drop rocket from their dependency tree:
 ```toml
 [dependencies]
-l402_middleware = { version = "2.3.8", default-features = false }
+l402_middleware = { version = "2.4.0", default-features = false }
 ```
 
 Ensure that you create a `.env` file based on the provided `.env_example` and configure all the necessary environment variables.
 
 `ROOT_KEY` signs every token, so whoever knows or guesses it can make tokens without paying. Set it to at least 32 random bytes, e.g. from `openssl rand -hex 32`. A blank one is refused. Changing it invalidates every token sold so far.
+
+### Upgrading from 2.3.8: tokens follow the L402 spec
+
+New tokens have the [format of the L402 spec](https://github.com/lightninglabs/L402/blob/master/macaroon-spec.md),
+so Lightning Labs' clients can pay for them. Tokens you have sold keep working.
+
+If your code reads the payment hash from a token, it's now in
+`mac.identifier()[2..34]`. In older tokens it's the whole identifier.
 
 ### Upgrading from 2.3.7: `libmacaroon` replaces `macaroon`
 
@@ -141,7 +149,7 @@ Code that only passes these values on compiles as before. If your project uses
 the `macaroon` crate itself, replace it:
 ```toml
 [dependencies]
-l402_middleware = "2.3.8"
+l402_middleware = "2.4.0"
 libmacaroon = { version = "0.4", default-features = false } # instead of macaroon = "0.3"
 ```
 
@@ -154,9 +162,9 @@ Then rename `macaroon::` to `libmacaroon::` in your code and adapt the calls:
 
 `libmacaroon` lists [all the differences](https://github.com/connyay/libmacaroon/blob/v0.4.0/README.md#api-changes-from-macaroon-030).
 
-The token format is the same, so the new crate doesn't invalidate tokens you
-have sold. Only those with a `with_bound` caveat have to be bought again, for
-the reason given under [Caveats](#caveats-what-a-token-is-bound-to).
+The new crate doesn't invalidate tokens you have sold. Only those with a
+`with_bound` caveat have to be bought again, for the reason given under
+[Caveats](#caveats-what-a-token-is-bound-to).
 
 ## Example
 ```rust

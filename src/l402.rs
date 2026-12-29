@@ -262,6 +262,12 @@ pub fn verify_l402_with_verifier(
     root_key: Vec<u8>,
     preimage: PaymentPreimage,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let keys = verification_keys(&root_key, &predicates(mac))?;
+    // Lightning Labs' clients add this caveat to a token they have paid for. It isn't part of
+    // what was sold.
+    let paid = format!("preimage={}", hex::encode(preimage.0));
+    let mut sold = predicates(mac);
+    sold.retain(|caveat| *caveat != paid.as_bytes());
+    verifier.satisfy_exact(&paid);
+    let keys = verification_keys(&root_key, &sold)?;
     verify_with_keys(mac, verifier, &keys, preimage)
 }
