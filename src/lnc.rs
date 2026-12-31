@@ -1464,8 +1464,8 @@ impl GoBNConnection {
                                                 eprintln!("✅ Ping ACK sent, recvSeq incremented to {}", self.recv_seq);
                                             }
 
-                                            // PROACTIVE FIX: Server pings are often sent when it's waiting for data.
-                                            // Resend Act 1 here to ensure it gets through if we are in handshake
+                                            // A ping during the handshake usually means the server is still
+                                            // waiting for data and may have missed Act 1, so send it again.
                                             if let Some(act1_json) = &self.last_act1_msg_json {
                                                 eprintln!("📤 Received PING waiting for Act 2; proactively resending Act 1...");
                                                 if let Err(e) = self.send_write.send(Message::Text(act1_json.clone())).await {
@@ -1535,8 +1535,8 @@ impl GoBNConnection {
                                                 }
                                                 Err(e) => {
                                                     eprintln!("❌ Failed to unwrap MsgData (seq {}): {}", seq, e);
-                                                    // CRITICAL FIX: We have already ACKed this sequence number.
-                                                    // We cannot retry it. This is a fatal protocol error.
+                                                    // The ACK for this sequence number has already been sent, so
+                                                    // the chunk cannot be requested again: the error is fatal.
                                                     return Err(format!("Fatal: Failed to unwrap MsgData (seq {}): {}", seq, e).into());
                                                 }
                                             }
@@ -2117,30 +2117,18 @@ impl LNCMailbox {
         // Send Act 1
         // CRITICAL: All messages are wrapped in MsgData and sent as GoBN DATA packets
         
-        // Cache Act 1 for retransmission if needed (e.g., if we get a NACK or timeout)
+        // The MsgData-wrapped form of Act 1. Nothing reads it; write_msg
+        // below wraps and sends independently.
         let mut act1_msgdata = Vec::with_capacity(5 + act1_msg.len());
         act1_msgdata.push(0); // Version 0
         let act1_len = act1_msg.len() as u32;
         act1_msgdata.extend_from_slice(&act1_len.to_be_bytes());
         act1_msgdata.extend_from_slice(&act1_msg);
 
-        // We can't cache the JSON string easily here without digging into write_msg internal logic,
-        // but write_msg handles wrapping and sending.
-        // Wait, GoBNConnection needs to know it's Act 1 for caching logic.
-        // I'll manually set the cache in GoBNConnection after constructing the packet in write_msg?
-        // No, let's just let write_msg handle the sending. 
-        // For the "resend Act 1 on timeout" feature, we might need to manually set `last_act1_msg_json` in `GoBNConnection`.
-        // Let's modify GoBNConnection to auto-cache if it's the first message? 
-        // Or simpler: just constructing the Act 1 packet manually here and setting it?
-        
-        // Let's trust GoBNConnection's write_msg for now. 
-        // For the "resend cache", we need to populate generic `last_act1_msg_json`.
-        // I'll calculate what the Act 1 JSON *would* be and set it.
-        // Actually, write_msg doesn't expose the JSON.
-        // I will simply call write_msg. If we lose Act 1 and timeout, we might fail to resend unless we fix the cache logic.
-        // FIX: Let's manually construct Act 1 JSON and set it in gobn struct publicly?
-        // Or add a method `set_act1_cache`.
-        // For now, I'll proceed with standard write_msg.
+        // The Act 1 resend cache (`last_act1_msg_json`) is left empty:
+        // write_msg wraps and sends the packet but does not expose the
+        // JSON it built, so the ping, NACK and timeout paths that read
+        // the cache never fire.
         
         gobn.write_msg(&act1_msg).await?;
         gobn.flush().await?;
@@ -2187,8 +2175,8 @@ impl LNCMailbox {
         self.recv_cipher = Some(TransportCipher::new(chaining_key, recv_key));
         self.shared_secret = Some(send_key); // Keep for compatibility
         
-        // CRITICAL FIX: Clear the Act 1 cache now that handshake is complete
-        // This prevents the client from resending Act 1 every time it receives a ping
+        // The handshake is complete, so drop the Act 1 cache: a ping
+        // after this point must not trigger a resend of Act 1.
         gobn.last_act1_msg_json = None;
         
         eprintln!("✅ Noise handshake completed!");
