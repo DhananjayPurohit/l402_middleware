@@ -1,11 +1,11 @@
-use std::{error::Error, sync::Arc, path::Path};
+use std::{error::Error, sync::Arc};
 use tokio::sync::Mutex;
 use std::future::Future;
 use std::pin::Pin;
-use cln_rpc::ClnRpc;
 use cln_rpc::model::requests::FetchinvoiceRequest;
 use cln_rpc::model::responses::FetchinvoiceResponse;
 use cln_rpc::primitives::Amount;
+use crate::cln::ClnConnection;
 use crate::lndrpc::lnrpc;
 
 use crate::lnclient;
@@ -41,15 +41,13 @@ pub trait Bolt12Backend: Send + Sync {
 
 /// CLN Implementation of Bolt12Backend
 struct ClnBolt12Backend {
-    client: Arc<Mutex<Option<ClnRpc>>>,
-    lightning_dir: String,
+    connection: Arc<ClnConnection>,
 }
 
 impl ClnBolt12Backend {
     fn new(lightning_dir: String) -> Self {
         Self {
-            client: Arc::new(Mutex::new(None)),
-            lightning_dir,
+            connection: ClnConnection::new(lightning_dir),
         }
     }
 }
@@ -61,21 +59,10 @@ impl Bolt12Backend for ClnBolt12Backend {
         amount_msat: u64,
         memo: Option<String>,
     ) -> Pin<Box<dyn Future<Output = Result<(String, Vec<u8>, Option<Vec<u8>>), Box<dyn Error + Send + Sync>>> + Send>> {
-        let client = Arc::clone(&self.client);
-        let lightning_dir = self.lightning_dir.clone();
+        let connection = Arc::clone(&self.connection);
         let offer = offer.to_string();
 
         Box::pin(async move {
-            let mut client_guard = client.lock().await;
-
-            if client_guard.is_none() {
-                let new_client = ClnRpc::new(Path::new(&lightning_dir)).await
-                    .map_err(|e| format!("CLN RPC error: {}", e))?;
-                *client_guard = Some(new_client);
-            }
-
-            let client = client_guard.as_mut().unwrap();
-
             let fetch_invoice_request = FetchinvoiceRequest {
                 offer: offer,
                 amount_msat: Some(Amount::from_msat(amount_msat)),
@@ -89,13 +76,7 @@ impl Bolt12Backend for ClnBolt12Backend {
                 payer_metadata: None,
             };
 
-            let response: FetchinvoiceResponse = match client.call_typed(&fetch_invoice_request).await {
-                Ok(res) => res,
-                Err(e) => {
-                    *client_guard = None;
-                    return Err(format!("CLN RPC error: {}", e).into());
-                }
-            };
+            let response: FetchinvoiceResponse = connection.call(&fetch_invoice_request).await?;
 
             let invoice_str = response.invoice;
 
@@ -104,13 +85,7 @@ impl Bolt12Backend for ClnBolt12Backend {
                 string: invoice_str.clone(),
             };
 
-            let decode_response: cln_rpc::model::responses::DecodeResponse = match client.call_typed(&decode_request).await {
-                 Ok(res) => res,
-                 Err(e) => {
-                     *client_guard = None;
-                     return Err(format!("CLN RPC error during decode: {}", e).into());
-                 }
-            };
+            let decode_response: cln_rpc::model::responses::DecodeResponse = connection.call(&decode_request).await?;
 
             // BOLT12 invoices return `invoice_payment_hash` (hex) instead of `payment_hash` (Sha256)
             let payment_hash_bytes = if let Some(ph) = decode_response.payment_hash {
@@ -136,20 +111,9 @@ impl Bolt12Backend for ClnBolt12Backend {
         use cln_rpc::model::requests::ListinvoicesRequest;
         use cln_rpc::model::responses::ListinvoicesInvoicesStatus;
 
-        let client = Arc::clone(&self.client);
-        let lightning_dir = self.lightning_dir.clone();
+        let connection = Arc::clone(&self.connection);
 
         Box::pin(async move {
-            let mut client_guard = client.lock().await;
-
-            if client_guard.is_none() {
-                let new_client = ClnRpc::new(Path::new(&lightning_dir)).await
-                    .map_err(|e| format!("CLN RPC error: {}", e))?;
-                *client_guard = Some(new_client);
-            }
-
-            let client = client_guard.as_mut().unwrap();
-
             let request = ListinvoicesRequest {
                 payment_hash: Some(hex::encode(&payment_hash)),
                 label: None,
@@ -160,13 +124,7 @@ impl Bolt12Backend for ClnBolt12Backend {
                 limit: None,
             };
 
-            let resp = match client.call_typed(&request).await {
-                Ok(res) => res,
-                Err(e) => {
-                    *client_guard = None;
-                    return Err(format!("CLN listinvoices error: {}", e).into());
-                }
-            };
+            let resp = connection.call(&request).await?;
 
             match resp.invoices.into_iter().next() {
                 Some(inv) if inv.status == ListinvoicesInvoicesStatus::PAID => {

@@ -9,11 +9,14 @@ use std::pin::Pin;
 use std::future::Future;
 use tokio::sync::Mutex;
 
+use crate::caveats::has_expired;
 use crate::utils;
 use crate::l402;
 use crate::lnclient;
-use crate::macaroon_util::get_macaroon_as_string;
+use crate::macaroon_util::{get_macaroon_as_string, signing_key};
 
+/// The price of a request in millisats. 0 or less means that there is none right now, e.g.
+/// because an exchange rate is missing. The request then gets an error instead of an invoice.
 type AmountFunc = Arc<dyn Fn(&Request<'_>) -> Pin<Box<dyn Future<Output = i64> + Send>> + Send + Sync>;
 
 type CaveatFunc = Arc<dyn Fn(&Request<'_>) -> Vec<String> + Send + Sync>;
@@ -31,6 +34,9 @@ impl L402Middleware {
         amount_func: AmountFunc,
         caveat_func: CaveatFunc,
     ) -> Result<L402Middleware, Box<dyn Error + Send + Sync>> {
+        // Fail now rather than on the first request
+        signing_key::<&str>(&ln_client_config.root_key, &[])?;
+
         // Initialize the LNClient using the configuration
         let ln_client = lnclient::LNClientConn::init(&ln_client_config).await?;
     
@@ -44,7 +50,25 @@ impl L402Middleware {
     }
 
     pub async fn set_l402_header(&self, request: &mut Request<'_>, caveats: Vec<String>) {
+        let refuse = |request: &mut Request<'_>, error: String| {
+            request.local_cache(|| l402::L402Info {
+                l402_type: l402::L402_TYPE_ERROR.to_string(),
+                error: Some(error),
+                preimage: None,
+                payment_hash: None,
+                auth_header: None,
+            });
+        };
+        // Don't take money for a token that is never accepted
+        if let Some(expiry) = caveats.iter().find(|caveat| has_expired(caveat.as_bytes())) {
+            return refuse(request, format!("`{}` has passed, or isn't a Unix time in seconds", expiry));
+        }
+
         let value_msat = (self.amount_func)(request).await;
+        // An invoice for 0 leaves the amount to the payer
+        if value_msat <= 0 {
+            return refuse(request, "There is no price for this request at the moment".to_string());
+        }
         let ln_invoice = lnrpc::Invoice {
             value_msat: value_msat,
             memo: l402::L402_HEADER.to_string(),
@@ -200,5 +224,104 @@ impl Fairing for L402Middleware {
         if let Some(header_value) = &l402_info.auth_header {
             response.set_header(Header::new(l402::L402_AUTHENTICATE_HEADER_NAME, header_value));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::caveats::RequestBinding;
+    use crate::cln::CLNOptions;
+    use lightning::types::payment::PaymentPreimage;
+    use rocket::local::asynchronous::Client;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const ROOT_KEY: &[u8] = b"root key for the middleware tests";
+
+    /// Counts the invoices it is asked for, and has none.
+    struct EmptyNode(Arc<AtomicUsize>);
+
+    impl lnclient::LNClient for EmptyNode {
+        fn add_invoice(
+            &self,
+            _: lnrpc::Invoice,
+        ) -> Pin<Box<dyn Future<Output = Result<lnrpc::AddInvoiceResponse, Box<dyn Error + Send + Sync>>> + Send>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Err("no invoice here".into()) })
+        }
+    }
+
+    #[rocket::get("/")]
+    fn page(info: l402::L402Info) -> String {
+        info.l402_type
+    }
+
+    /// The type of a request with a token for `caveats`, or without one, and the number of
+    /// invoices that the node was asked for.
+    async fn get(price: i64, caveats: &[String], with_token: bool) -> (String, usize) {
+        let invoices = Arc::new(AtomicUsize::new(0));
+        let (preimage, sold) = (PaymentPreimage([7; 32]), caveats.to_vec());
+        let middleware = L402Middleware {
+            amount_func: Arc::new(move |_| Box::pin(async move { price })),
+            caveat_func: Arc::new(move |_| sold.clone()),
+            ln_client: Arc::new(Mutex::new(EmptyNode(invoices.clone()))),
+            root_key: ROOT_KEY.to_vec(),
+        };
+        let server = rocket::build().attach(middleware).mount("/", rocket::routes![page]);
+        let client = Client::tracked(server).await.unwrap();
+        let mut request = client.get("/").header(Header::new(l402::L402_HEADER_NAME, l402::L402_HEADER));
+        if with_token {
+            let hash = PaymentHash::from(preimage);
+            let token = get_macaroon_as_string(hash, caveats.to_vec(), ROOT_KEY.to_vec()).unwrap();
+            let token = format!("L402 {}:{}", token, hex::encode(preimage.0));
+            request = request.header(Header::new(l402::L402_AUTHORIZATION_HEADER_NAME, token));
+        }
+        let l402_type = request.dispatch().await.into_string().await.unwrap();
+        (l402_type, invoices.load(Ordering::SeqCst))
+    }
+
+    #[rocket::async_test]
+    async fn nothing_is_sold_without_a_price() {
+        let caveats = RequestBinding::path("/", "GET").to_caveats();
+        for (price, invoices) in [(1, 1), (0, 0), (-1, 0)] {
+            assert_eq!(get(price, &caveats, false).await, (l402::L402_TYPE_ERROR.to_string(), invoices));
+        }
+    }
+
+    #[rocket::async_test]
+    async fn expired_token_is_neither_accepted_nor_sold() {
+        for (expiry, valid) in [("4102444800", true), ("1000000000", false), ("2100-01-01", false)] {
+            let mut caveats = RequestBinding::path("/", "GET").to_caveats();
+            caveats.push(format!("ExpiresAt = {}", expiry));
+            let (l402_type, _) = get(1000, &caveats, true).await;
+            assert_eq!(l402_type == l402::L402_TYPE_PAID, valid, "{expiry}: {l402_type}");
+            let (_, invoices) = get(1000, &caveats, false).await;
+            assert_eq!(invoices == 1, valid, "{expiry}");
+        }
+    }
+
+    #[tokio::test]
+    async fn blank_root_key_fails_at_startup() {
+        // This client only connects once it is used.
+        let config = |root_key: &[u8]| lnclient::LNClientConfig {
+            ln_client_type: "CLN".to_string(),
+            lnd_config: None,
+            lnurl_config: None,
+            nwc_config: None,
+            cln_config: Some(CLNOptions { lightning_dir: "/nonexistent".to_string() }),
+            bolt12_config: None,
+            eclair_config: None,
+            root_key: root_key.to_vec(),
+        };
+        let start = |root_key| {
+            L402Middleware::new_l402_middleware(
+                config(root_key),
+                Arc::new(|_| Box::pin(async { 1000 })),
+                Arc::new(|_| Vec::new()),
+            )
+        };
+        assert!(start(b"secret").await.is_ok());
+        let error = start(b"").await.err().expect("refused").to_string();
+        assert!(error.contains("root key"), "{error}");
     }
 }

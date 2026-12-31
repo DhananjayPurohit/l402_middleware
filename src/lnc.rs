@@ -1,5 +1,5 @@
 use std::error::Error;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tokio::sync::{Mutex};
 use tokio_tungstenite::{connect_async, tungstenite::{protocol::Message}};
@@ -377,6 +377,13 @@ pub fn parse_pairing_phrase(phrase: &str) -> Result<LNCPairingData, Box<dyn Erro
 pub fn parse_pairing_phrase_from_entropy(entropy_hex: &str) -> Result<LNCPairingData, Box<dyn Error + Send + Sync>> {
     let passphrase_entropy = hex::decode(entropy_hex.trim())
         .map_err(|e| format!("Invalid entropy hex: {}", e))?;
+    // Anything else is no pairing secret, and a short one could be guessed.
+    if passphrase_entropy.len() != NUM_PASSPHRASE_ENTROPY_BYTES {
+        return Err(format!(
+            "Invalid pairing secret: expected {} bytes, got {}",
+            NUM_PASSPHRASE_ENTROPY_BYTES, passphrase_entropy.len()
+        ).into());
+    }
     
     // Never log the entropy — stream ID and SPAKE2 passphrase both derive from it.
     eprintln!("Passphrase entropy: {} bytes", passphrase_entropy.len());
@@ -401,35 +408,91 @@ pub fn parse_pairing_phrase_from_entropy(entropy_hex: &str) -> Result<LNCPairing
     })
 }
 
+/// How long to try for a session, retries included. A node only accepts a new session
+/// after it noticed that the old one is gone, which can take it about 13 seconds.
+const CONNECT_DEADLINE: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 60 });
+
+/// How long to wait for an answer to a GoBN SYN before sending it again.
+const SYN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How many times lightning-node-connect uses a transport key before replacing it.
+const KEY_ROTATION_INTERVAL: u64 = 1000;
+
+/// One direction of the encrypted transport after the handshake.
+///
+/// Both ends count how often a key was used and replace it at the same moment, with
+/// `(salt, key) = HKDF(salt, key)` as in BOLT #8. Nonces are implicit, so a frame that
+/// was sealed with the wrong key or nonce can't be read by the other end.
+#[derive(Clone)]
+struct TransportCipher {
+    salt: [u8; 32],
+    key: [u8; 32],
+    nonce: u64,
+}
+
+impl TransportCipher {
+    fn new(salt: [u8; 32], key: [u8; 32]) -> Self {
+        Self { salt, key, nonce: 0 }
+    }
+
+    fn seal(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, chacha20poly1305::Error> {
+        let sealed = self.cipher().encrypt(&self.nonce_bytes(), plaintext)?;
+        self.advance();
+        Ok(sealed)
+    }
+
+    fn open(&mut self, sealed: &[u8]) -> Result<Vec<u8>, chacha20poly1305::Error> {
+        let plaintext = self.cipher().decrypt(&self.nonce_bytes(), sealed)?;
+        self.advance();
+        Ok(plaintext)
+    }
+
+    fn cipher(&self) -> ChaCha20Poly1305 {
+        ChaCha20Poly1305::new(&self.key.into())
+    }
+
+    fn nonce_bytes(&self) -> Nonce {
+        let mut nonce = Nonce::default();
+        nonce[4..].copy_from_slice(&self.nonce.to_le_bytes());
+        nonce
+    }
+
+    fn advance(&mut self) {
+        self.nonce += 1;
+        if self.nonce == KEY_ROTATION_INTERVAL {
+            let mut okm = [0u8; 64];
+            Hkdf::<Sha256>::new(Some(&self.salt), &self.key)
+                .expand(&[], &mut okm)
+                .expect("64 bytes is a valid HKDF output length");
+            self.salt.copy_from_slice(&okm[..32]);
+            self.key.copy_from_slice(&okm[32..]);
+            self.nonce = 0;
+        }
+    }
+}
+
 /// Represents an LNC mailbox connection
 pub struct LNCMailbox {
     passphrase_entropy: Vec<u8>,
     stretched_passphrase: Option<Vec<u8>>,
     stream_id: Vec<u8>,
     local_keypair: Keypair,
-    remote_public: Option<PublicKey>,
+    // The node's static key, once the node has switched from the passphrase to the static keys
+    paired_with: Option<PublicKey>,
     shared_secret: Option<[u8; 32]>,
     mailbox_server: String,
     
     // Separate ciphers for sending and receiving (Noise protocol requirement)
-    send_cipher: Option<ChaCha20Poly1305>,
-    recv_cipher: Option<ChaCha20Poly1305>,
-    
-    // Store keys separately so we can recreate ciphers on clone
-    send_key: Option<[u8; 32]>,
-    recv_key: Option<[u8; 32]>,
+    send_cipher: Option<TransportCipher>,
+    recv_cipher: Option<TransportCipher>,
     
     /// Authentication data received from server in Act 2 (to be sent as gRPC metadata)
     pub auth_data: Option<String>,
     
-    // Implicit nonces (counters), not sent on wire
-    send_nonce: u64,
-    recv_nonce: u64,
-    
-    connection: Option<Arc<Mutex<MailboxConnection>>>,
+    // Only whoever uses the connection keeps it alive, so an ended one can't be handed out again.
+    connection: Weak<Mutex<MailboxConnection>>,
 }
 
-#[derive(Clone)]
 struct HandshakeParams {
     noise_state: NoiseHandshakeState,
     act1_msg: Vec<u8>,
@@ -447,17 +510,13 @@ impl LNCMailbox {
             stretched_passphrase: None,
             stream_id: pairing_data.stream_id,
             local_keypair: pairing_data.local_keypair,
-            remote_public: None,
+            paired_with: None,
             shared_secret: None,
             mailbox_server: server,
             send_cipher: None,
             recv_cipher: None,
-            send_key: None,
-            recv_key: None,
-            send_nonce: 0,
-            recv_nonce: 0,
             auth_data: None,
-            connection: None,
+            connection: Weak::new(),
         })
     }
     
@@ -468,7 +527,7 @@ impl LNCMailbox {
     pub fn encrypt(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, Box<dyn Error + Send + Sync>> {
         eprintln!("🔒 Encrypting {} bytes to send", plaintext.len());
         
-        let cipher = self.send_cipher.as_ref()
+        let cipher = self.send_cipher.as_mut()
             .ok_or("Send cipher not initialized. Complete the Noise handshake before encrypting.")?;
         
         if plaintext.len() > 65535 {
@@ -479,23 +538,13 @@ impl LNCMailbox {
         let length = plaintext.len() as u16;
         let length_bytes = length.to_be_bytes();
         
-        let mut nonce_bytes = [0u8; 12];
-        nonce_bytes[4..12].copy_from_slice(&self.send_nonce.to_le_bytes());
-        let nonce = Nonce::from_slice(&nonce_bytes);
-        self.send_nonce = self.send_nonce.checked_add(1).ok_or("Send nonce overflow")?;
-        
-        let encrypted_header = cipher.encrypt(nonce, &length_bytes[..])
+        let encrypted_header = cipher.seal(&length_bytes)
             .map_err(|e| format!("Failed to encrypt length header: {}", e))?;
         
         eprintln!("   📏 Encrypted length header: {} bytes -> {} bytes", length_bytes.len(), encrypted_header.len());
         
         // Step 2: Encrypt the message body
-        let mut nonce_bytes = [0u8; 12];
-        nonce_bytes[4..12].copy_from_slice(&self.send_nonce.to_le_bytes());
-        let nonce = Nonce::from_slice(&nonce_bytes);
-        self.send_nonce = self.send_nonce.checked_add(1).ok_or("Send nonce overflow")?;
-        
-        let encrypted_body = cipher.encrypt(nonce, plaintext)
+        let encrypted_body = cipher.seal(plaintext)
             .map_err(|e| format!("Failed to encrypt body: {}", e))?;
         
         eprintln!("   📦 Encrypted body: {} bytes -> {} bytes", plaintext.len(), encrypted_body.len());
@@ -512,8 +561,11 @@ impl LNCMailbox {
     /// Implements the Noise Machine's length-prefixed framing:
     /// 1. Decrypt 18-byte length header -> 2 bytes length
     /// 2. Decrypt (length + 16) bytes body -> length bytes plaintext
+    ///
+    /// The cipher only moves on once a whole frame was read, so after an "Incomplete
+    /// message" error the same frame can be tried again when more of it has arrived.
     pub fn decrypt(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>, Box<dyn Error + Send + Sync>> {
-        let cipher = self.recv_cipher.as_ref()
+        let mut cipher = self.recv_cipher.clone()
             .ok_or("Recv cipher not initialized")?;
         
         // Minimum size: 18 bytes (encrypted header with MAC)
@@ -524,12 +576,7 @@ impl LNCMailbox {
         // Step 1: Decrypt the length header (first 18 bytes: 2 bytes + 16-byte MAC)
         let encrypted_header = &ciphertext[0..18];
         
-        let mut nonce_bytes = [0u8; 12];
-        nonce_bytes[4..12].copy_from_slice(&self.recv_nonce.to_le_bytes());
-        let nonce = Nonce::from_slice(&nonce_bytes);
-        self.recv_nonce = self.recv_nonce.checked_add(1).ok_or("Recv nonce overflow")?;
-        
-        let length_bytes = cipher.decrypt(nonce, encrypted_header)
+        let length_bytes = cipher.open(encrypted_header)
             .map_err(|e| format!("Failed to decrypt length header: {}", e))?;
         
         if length_bytes.len() != 2 {
@@ -550,13 +597,9 @@ impl LNCMailbox {
         
         let encrypted_body = &ciphertext[18..18 + expected_body_len];
         
-        let mut nonce_bytes = [0u8; 12];
-        nonce_bytes[4..12].copy_from_slice(&self.recv_nonce.to_le_bytes());
-        let nonce = Nonce::from_slice(&nonce_bytes);
-        self.recv_nonce = self.recv_nonce.checked_add(1).ok_or("Recv nonce overflow")?;
-        
-        let plaintext = cipher.decrypt(nonce, encrypted_body)
+        let plaintext = cipher.open(encrypted_body)
             .map_err(|e| format!("Failed to decrypt body: {}", e))?;
+        self.recv_cipher = Some(cipher);
         
         eprintln!("🔓 Decrypted {} bytes from server", plaintext.len());
         
@@ -570,70 +613,47 @@ impl LNCMailbox {
         Ok(plaintext)
     }
     
-    /// Get the receive SID for client (server-to-client stream)
-    /// In LNC client: receiveSID := GetSID(sid, true) which returns sid
-    fn get_receive_sid(&self) -> [u8; 64] {
-        let mut sid = [0u8; 64];
-        sid.copy_from_slice(&self.stream_id);
-        sid
-    }
-    
-    /// Get the send SID for client (client-to-server stream)
-    /// In LNC client: sendSID := GetSID(sid, false) which returns sid ^ 0x01
-    fn get_send_sid(&self) -> [u8; 64] {
-        let mut sid = [0u8; 64];
-        sid.copy_from_slice(&self.stream_id);
-        sid[63] ^= 0x01;
-        sid
-    }
-    
-    /// Get or create the mailbox connection (lazy connection)
-    pub async fn get_connection(&mut self) -> Result<Arc<Mutex<MailboxConnection>>, Box<dyn Error + Send + Sync>> {
-        if let Some(ref conn) = self.connection {
-            return Ok(Arc::clone(conn));
-        }
-        
-        // Stretch the passphrase if not already done
-        if self.stretched_passphrase.is_none() {
-            eprintln!("🔐 Stretching passphrase with scrypt (N={}, R={}, P={})...", SCRYPT_N, SCRYPT_R, SCRYPT_P);
-            self.stretched_passphrase = Some(stretch_passphrase(&self.passphrase_entropy)?);
-            eprintln!("✅ Passphrase stretched");
-        }
-        
-        let receive_sid = self.get_receive_sid();
-        let send_sid = self.get_send_sid();
-
-        // Never log stream IDs — they let an attacker occupy the mailbox stream.
-        eprintln!("Connecting to mailbox server");
-        eprintln!("  Full Stream ID: {} bytes", self.stream_id.len());
-        eprintln!("  Receive SID: {} bytes", receive_sid.len());
-        eprintln!("  Send SID: {} bytes", send_sid.len());
-        
-        self.connect_to_mailbox().await
-    }
-    
-    pub async fn connect_to_mailbox(&mut self) -> Result<Arc<Mutex<MailboxConnection>>, Box<dyn Error + Send + Sync>> {
-        let receive_sid = self.get_receive_sid();
-        let send_sid = self.get_send_sid();
-        
-        // v8: Log PID to help identify ghost processes
-        eprintln!("🆔 Process ID: {}", std::process::id());
-        
-        // v4: Pre-compute Noise Act 1 and state machine BEFORE the loop.
-        // SPAKE2 masking is expensive and should only happen once.
-        eprintln!("🔐 Pre-computing Noise Act 1 (SPAKE2 masking)...");
-        let mut noise_state = NoiseHandshakeState::new(
-            &self.local_keypair,
-            self.stretched_passphrase.as_ref().unwrap().clone(),
-        )?;
-        let act1_msg = noise_state.act1()?;
-        eprintln!("✅ Act 1 pre-computed ({} bytes)", act1_msg.len());
-        
-        let params = HandshakeParams {
-            noise_state,
-            act1_msg,
+    /// The stream IDs of a session at the relay: (server to client, client to server).
+    /// Same as `ConnData.SID` and `GetSID` in the reference implementation.
+    fn stream_ids(&self, paired_with: Option<PublicKey>) -> Result<([u8; 64], [u8; 64]), Box<dyn Error + Send + Sync>> {
+        let receive_sid: [u8; 64] = match paired_with {
+            Some(node) => {
+                let shared = secp256k1::ecdh::SharedSecret::new(&node, &self.local_keypair.secret_key());
+                // HKDF-Extract(salt, input) is HMAC(key = salt, message = input).
+                let (entropy, _) = Hkdf::<Sha256>::extract(Some(&shared.secret_bytes()), b"mailbox");
+                Sha512::digest(entropy).into()
+            }
+            None => self.stream_id.as_slice().try_into().map_err(|_| "The stream ID must have 64 bytes")?,
         };
-
+        let mut send_sid = receive_sid;
+        send_sid[63] ^= 0x01;
+        Ok((receive_sid, send_sid))
+    }
+    
+    /// The current connection, or a new one if there is none.
+    ///
+    /// A connection lives as long as someone holds the returned `Arc`.
+    pub async fn get_connection(&mut self) -> Result<Arc<Mutex<MailboxConnection>>, Box<dyn Error + Send + Sync>> {
+        match self.connection.upgrade() {
+            Some(connection) => Ok(connection),
+            None => self.connect_to_mailbox().await,
+        }
+    }
+    
+    /// Start a new session with the node. The node drops the previous one, if there was any.
+    pub async fn connect_to_mailbox(&mut self) -> Result<Arc<Mutex<MailboxConnection>>, Box<dyn Error + Send + Sync>> {
+        // The relay answers for the node and may never do so, at any step of the way.
+        tokio::time::timeout(CONNECT_DEADLINE, self.connect_with_retries())
+            .await
+            .map_err(|_| format!("No LNC session after {} seconds", CONNECT_DEADLINE.as_secs()))?
+    }
+    
+    /// The passphrase only works once. After that first session, both ends know each other's
+    /// static key, and the node waits for the next one on a stream derived from these keys.
+    ///
+    /// The client can't tell whether the last message of the pairing reached the node. If it
+    /// didn't, the node still waits for the passphrase, so every third attempt uses that.
+    async fn connect_with_retries(&mut self) -> Result<Arc<Mutex<MailboxConnection>>, Box<dyn Error + Send + Sync>> {
         let max_retries = 10;
         let mut attempt = 0;
         
@@ -642,10 +662,11 @@ impl LNCMailbox {
                 eprintln!("Retrying mailbox connection (attempt {}/{})...", attempt + 1, max_retries);
             }
             
-            // v4: Pass pre-computed params (cloned if we need to retry)
-            match self.perform_dual_stream_handshake(&receive_sid, &send_sid, params.clone()).await {
+            let paired_with = self.paired_with.filter(|_| attempt % 3 != 2);
+            match self.start_session(paired_with).await {
                 Ok(conn) => {
                     eprintln!("✅ Successfully completed LNC handshake");
+                    self.connection = Arc::downgrade(&conn);
                     return Ok(conn);
                 }
                 Err(e) => {
@@ -681,6 +702,32 @@ impl LNCMailbox {
                 }
             }
         }
+    }
+    
+    async fn start_session(&mut self, paired_with: Option<PublicKey>) -> Result<Arc<Mutex<MailboxConnection>>, Box<dyn Error + Send + Sync>> {
+        // Never log stream IDs — they let an attacker occupy the mailbox stream.
+        let (receive_sid, send_sid) = self.stream_ids(paired_with)?;
+        
+        // Prepare Act 1 before dialing. The node waits only 5 seconds for it.
+        let mut noise_state = match paired_with {
+            Some(node) => {
+                eprintln!("Connecting to mailbox server with the paired keys");
+                NoiseHandshakeState::reconnect(&self.local_keypair, &node)?
+            }
+            None => {
+                eprintln!("Connecting to mailbox server with the pairing phrase");
+                if self.stretched_passphrase.is_none() {
+                    eprintln!("🔐 Stretching passphrase with scrypt (N={}, R={}, P={})...", SCRYPT_N, SCRYPT_R, SCRYPT_P);
+                    self.stretched_passphrase = Some(stretch_passphrase(&self.passphrase_entropy)?);
+                    eprintln!("✅ Passphrase stretched");
+                }
+                let stretched = self.stretched_passphrase.clone().unwrap_or_default();
+                NoiseHandshakeState::new(&self.local_keypair, stretched)?
+            }
+        };
+        let act1_msg = noise_state.act1()?;
+        
+        self.perform_dual_stream_handshake(&receive_sid, &send_sid, HandshakeParams { noise_state, act1_msg }).await
     }
     
     /// Perform the LNC handshake using GoBN protocol
@@ -719,7 +766,7 @@ impl LNCMailbox {
         
         eprintln!("📤 Sending GoBN SYN to server (client→server stream)");
         eprintln!("   Stream ID: {} bytes", send_sid.len());
-        if let Err(e) = send_write.send(Message::Text(syn_msg)).await {
+        if let Err(e) = send_write.send(Message::Text(syn_msg.clone())).await {
             let _ = send_write.close().await;
             return Err(format!("Failed to send GoBN SYN: {}", e).into());
         }
@@ -762,11 +809,18 @@ impl LNCMailbox {
         
         // Retry reading SYN up to 10 times with reconnection on "stream not found"
         for retry_attempt in 0..10 {
-            let response = recv_read.next().await;
+            let Ok(response) = tokio::time::timeout(SYN_TIMEOUT, recv_read.next()).await else {
+                // The node may have missed the SYN. It expects to get it again.
+                eprintln!("⏳ No SYN from server yet, sending ours again...");
+                send_write.send(Message::Text(syn_msg.clone())).await
+                    .map_err(|e| format!("Failed to resend GoBN SYN: {}", e))?;
+                continue;
+            };
             
             match response {
                 Some(Ok(Message::Text(text))) => {
-                    eprintln!("📥 Server response: {}", text);
+                    // Never log the reply itself, it repeats the stream ID.
+                    eprintln!("📥 Server response: {} bytes", text.len());
                     
                     if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {
                         // Check for error response from Relay
@@ -774,8 +828,10 @@ impl LNCMailbox {
                             let code = error.get("code").and_then(|c| c.as_i64()).unwrap_or(0);
                             let msg = error.get("message").and_then(|m| m.as_str()).unwrap_or("Unknown error");
                             
-                            if (code == 2 || msg.contains("stream not found")) && retry_attempt < 9 {
-                                eprintln!("⚠️  Stream not found (attempt {}/10). Re-subscribing...", retry_attempt + 1);
+                            // The node opens this stream when it gets our SYN. If that takes longer
+                            // than this, it wasn't there yet, and the SYN has to be sent again.
+                            if (code == 2 || msg.contains("stream not found")) && retry_attempt < 3 {
+                                eprintln!("⚠️  Stream not found (attempt {}/4). Re-subscribing...", retry_attempt + 1);
                                 
                                 // Close current connection and wait
                                 let _ = recv_write.close().await;
@@ -878,7 +934,7 @@ impl LNCMailbox {
         }
         
         if !syn_received {
-            return Err("Failed to receive SYN from server after retries".into());
+            return Err("timeout waiting for SYN from server".into());
         }
         
         let response = response_opt.unwrap();
@@ -946,27 +1002,11 @@ impl LNCMailbox {
                                 let mut gobn = GoBNConnection::new(send_write, recv_read, send_sid_base64.clone());
 
                                 // Perform Noise handshake over the GoBN connection
-                                self.perform_noise_handshake(&mut gobn, params.noise_state.clone(), params.act1_msg.clone()).await?;
+                                self.perform_noise_handshake(&mut gobn, params.noise_state, params.act1_msg).await?;
 
-                                // Create connection with initialized cipher
-                                let connection = MailboxConnection {
-                                    gobn: Arc::new(Mutex::new(gobn)),
-                                    mailbox: Arc::new(Mutex::new(self.clone())),
-                                    read_buffer: Arc::new(Mutex::new(Vec::new())),
-                                    write_buffer: Arc::new(Mutex::new(Vec::new())),
-                                    encrypted_buffer: Arc::new(Mutex::new(Vec::new())),
-                                    reading: Arc::new(Mutex::new(false)),
-                                    read_error: Arc::new(Mutex::new(None)),
-                                    writing: Arc::new(Mutex::new(false)),
-                                    http2_ready: Arc::new(Mutex::new(false)),
-                                };
-                                
-                                let connection_arc = Arc::new(Mutex::new(connection));
-                                self.connection = Some(Arc::clone(&connection_arc));
-                                
                                 eprintln!("✅ LNC connection fully established!");
                                 
-                                return Ok(connection_arc);
+                                return Ok(Arc::new(Mutex::new(MailboxConnection::new(gobn, self.clone()))));
                             }
                             
                             // Might be other data (FIN=0x05, etc.)
@@ -976,7 +1016,8 @@ impl LNCMailbox {
                     }
                 }
                 
-                Err(format!("Unexpected response from server: {}", text).into())
+                // The reply repeats the stream ID, and callers may pass this error on.
+                Err(format!("Unexpected response from server ({} bytes)", text.len()).into())
             }
             Ok(Message::Binary(data)) => {
                 eprintln!("📥 Binary response ({} bytes)", data.len());
@@ -1094,25 +1135,9 @@ impl LNCMailbox {
                     // Perform Noise handshake over the GoBN connection
                     self.perform_noise_handshake(&mut gobn, params.noise_state, params.act1_msg).await?;
 
-                    // Create connection with initialized cipher
-                    let connection = MailboxConnection {
-                        gobn: Arc::new(Mutex::new(gobn)),
-                        mailbox: Arc::new(Mutex::new(self.clone())),
-                        read_buffer: Arc::new(Mutex::new(Vec::new())),
-                        write_buffer: Arc::new(Mutex::new(Vec::new())),
-                        encrypted_buffer: Arc::new(Mutex::new(Vec::new())),
-                        reading: Arc::new(Mutex::new(false)),
-                        read_error: Arc::new(Mutex::new(None)),
-                        writing: Arc::new(Mutex::new(false)),
-                        http2_ready: Arc::new(Mutex::new(false)),
-                    };
-                    
-                    let connection_arc = Arc::new(Mutex::new(connection));
-                    self.connection = Some(Arc::clone(&connection_arc));
-                    
                     eprintln!("✅ LNC connection fully established!");
                     
-                    return Ok(connection_arc);
+                    return Ok(Arc::new(Mutex::new(MailboxConnection::new(gobn, self.clone()))));
                 }
                 
                 Err(format!("Unexpected binary response: {} bytes", data.len()).into())
@@ -1137,6 +1162,12 @@ const GBN_MSG_SYNACK: u8 = 0x06;
 const GBN_TRUE: u8 = 0x01;
 const GBN_FALSE: u8 = 0x00;
 const GBN_N: u8 = 20; // Default window size
+
+/// Largest message to put together from GoBN packets: a MsgData header (5 bytes) around
+/// one Noise frame (18-byte length header, up to 65535 bytes of data, 16-byte MAC).
+/// Nothing is authenticated until the message is complete, so the relay could
+/// otherwise make this buffer grow without end.
+const MAX_MSGDATA_SIZE: usize = 5 + 18 + 65535 + 16;
 
 /// Helper functions for GoBN message serialization (matching Go reference implementation)
 fn create_gbn_syn(n: u8) -> Vec<u8> {
@@ -1178,7 +1209,14 @@ pub struct GoBNConnection {
     // MUST be cleared after handshake completes to prevent infinite resending.
     pub last_act1_msg_json: Option<String>,
     created_at: tokio::time::Instant,
+    last_packet: LastPacket,
 }
+
+/// When the last packet from the node arrived.
+type LastPacket = Arc<std::sync::Mutex<tokio::time::Instant>>;
+
+/// How long the node may stay silent. It pings an idle client every 8 seconds.
+const MAX_SILENCE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
 
 impl GoBNConnection {
     pub fn new(
@@ -1195,7 +1233,17 @@ impl GoBNConnection {
             recv_buffer: Vec::new(),
             last_act1_msg_json: None,
             created_at: tokio::time::Instant::now(),
+            last_packet: Arc::new(std::sync::Mutex::new(tokio::time::Instant::now())),
         }
+    }
+
+    /// Tell the node that this session is over, and hang up. Without it, the node only
+    /// notices when the client doesn't answer a ping, and accepts no new session until then.
+    async fn close(&mut self) {
+        let fin = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, create_gbn_fin());
+        let msg = format!(r#"{{"desc":{{"stream_id":"{}"}},"msg":"{}"}}"#, self.send_sid_base64, fin);
+        let _ = self.send_write.send(Message::Text(msg)).await;
+        let _ = self.send_write.close().await;
     }
 
     /// Unwrap MsgData format from a byte buffer
@@ -1278,8 +1326,8 @@ impl GoBNConnection {
                 eprintln!("✅ GoBN DATA packet sent to WebSocket (seq={}), now flushing...", current_seq);
             }
             Err(e) => {
-                return Err(format!("Failed to send Noise message (seq {}): {}. Message length: {} bytes, stream_id: {}", 
-                    current_seq, e, msg_len, &self.send_sid_base64[..self.send_sid_base64.len().min(20)]).into());
+                return Err(format!("Failed to send Noise message (seq {}): {}. Message length: {} bytes",
+                    current_seq, e, msg_len).into());
             }
         }
         Ok(())
@@ -1292,6 +1340,20 @@ impl GoBNConnection {
         Ok(())
     }
     
+    /// Add a packet's payload to the message being put together.
+    fn buffer_chunk(&mut self, payload: &[u8]) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let size = self.recv_buffer.len() + payload.len();
+        if size > MAX_MSGDATA_SIZE {
+            self.recv_buffer = Vec::new();
+            return Err(format!(
+                "Incoming message is too large: {} bytes or more (limit {})",
+                size, MAX_MSGDATA_SIZE
+            ).into());
+        }
+        self.recv_buffer.extend_from_slice(payload);
+        Ok(())
+    }
+
     pub async fn read_msg(&mut self) -> Result<Vec<u8>, Box<dyn Error + Send + Sync>> {
         use futures_util::StreamExt;
         
@@ -1322,7 +1384,10 @@ impl GoBNConnection {
             ).await;
 
             let response = match response_result {
-                Ok(Some(Ok(msg))) => msg,
+                Ok(Some(Ok(msg))) => {
+                    *self.last_packet.lock().unwrap() = tokio::time::Instant::now();
+                    msg
+                }
                 Ok(Some(Err(e))) => {
                     return Err(format!("WebSocket error while waiting for response: {}", e).into());
                 }
@@ -1438,7 +1503,7 @@ impl GoBNConnection {
                                         eprintln!("✅ Accepting DATA packet with matching sequence number (seq={})", seq);
                                         
                                         // Append payload to reassembly buffer FIRST
-                                        self.recv_buffer.extend_from_slice(payload);
+                                        self.buffer_chunk(payload)?;
                                         
                                         // Send ACK immediately - CRITICAL for GoBN protocol
                                         let ack_packet = create_gbn_ack(seq);
@@ -1568,7 +1633,7 @@ impl GoBNConnection {
                                 continue;
                             }
                             
-                            self.recv_buffer.extend_from_slice(payload);
+                            self.buffer_chunk(payload)?;
                             
                              // Send ACK immediately
                             let ack_packet = create_gbn_ack(seq);
@@ -1619,8 +1684,18 @@ impl GoBNConnection {
     }
 }
 
-/// Noise handshake state machine implementing XX pattern with SPAKE2
+/// The two Noise patterns of lightning-node-connect.
+#[derive(Clone, Copy, PartialEq)]
+enum Pattern {
+    /// XXeke+SPAKE2: authenticated by the passphrase, exchanges the static keys.
+    Pairing,
+    /// KK: both ends know each other's static key from pairing.
+    Paired,
+}
+
+/// Noise handshake state machine for the client's side of both patterns
 struct NoiseHandshakeState {
+    pattern: Pattern,
     secp: Secp256k1<secp256k1::All>,
     local_keypair: Keypair,
     local_ephemeral: Option<Keypair>,
@@ -1641,33 +1716,32 @@ struct NoiseHandshakeState {
     auth_data: Option<String>,
 }
 
-
-impl Clone for NoiseHandshakeState {
-    fn clone(&self) -> Self {
-        Self {
-            secp: self.secp.clone(),
-            local_keypair: self.local_keypair,
-            local_ephemeral: self.local_ephemeral,
-            remote_ephemeral: self.remote_ephemeral,
-            remote_static: self.remote_static,
-            passphrase_entropy: self.passphrase_entropy.clone(),
-            chaining_key: self.chaining_key,
-            handshake_digest: self.handshake_digest,
-            temp_key: self.temp_key,
-            cipher: self.cipher.as_ref().map(|_| ChaCha20Poly1305::new(&self.temp_key.into())),
-            cipher_nonce: self.cipher_nonce,
-            version: self.version,
-            auth_data: self.auth_data.clone(),
-        }
-    }
-}
-
 impl NoiseHandshakeState {
+    /// The first handshake, authenticated by the (stretched) passphrase.
     fn new(local_keypair: &Keypair, passphrase_entropy: Vec<u8>) -> Result<Self, Box<dyn Error + Send + Sync>> {
+        Self::with_pattern(Pattern::Pairing, local_keypair, passphrase_entropy)
+    }
+
+    /// Any later handshake, authenticated by the static keys exchanged in the first one.
+    fn reconnect(local_keypair: &Keypair, remote_static: &PublicKey) -> Result<Self, Box<dyn Error + Send + Sync>> {
+        let mut state = Self::with_pattern(Pattern::Paired, local_keypair, Vec::new())?;
+        state.mix_hash(&local_keypair.public_key().serialize());
+        state.mix_hash(&remote_static.serialize());
+        state.remote_static = Some(*remote_static);
+        Ok(state)
+    }
+
+    fn with_pattern(
+        pattern: Pattern,
+        local_keypair: &Keypair,
+        passphrase_entropy: Vec<u8>,
+    ) -> Result<Self, Box<dyn Error + Send + Sync>> {
         let secp = Secp256k1::new();
         
-        // Initialize protocol name: "Noise_XXeke+SPAKE2_secp256k1_ChaChaPoly_SHA256"
-        let protocol_name = b"Noise_XXeke+SPAKE2_secp256k1_ChaChaPoly_SHA256";
+        let protocol_name: &[u8] = match pattern {
+            Pattern::Pairing => b"Noise_XXeke+SPAKE2_secp256k1_ChaChaPoly_SHA256",
+            Pattern::Paired => b"Noise_KK_secp256k1_ChaChaPoly_SHA256",
+        };
         let proto_hash = Sha256::digest(protocol_name);
         eprintln!("🔍 Protocol name hash: {}", hex::encode(&proto_hash));
         let chaining_key: [u8; 32] = proto_hash.into();
@@ -1681,6 +1755,7 @@ impl NoiseHandshakeState {
         eprintln!("🔍 Prologue mixed hash: {}", hex::encode(&handshake_digest));
         
         Ok(Self {
+            pattern,
             secp,
             local_keypair: *local_keypair,
             local_ephemeral: None,
@@ -1710,20 +1785,29 @@ impl NoiseHandshakeState {
         self.local_ephemeral = Some(ephemeral);
         
         // Mix unmasked ephemeral into hash
+        // Never log the unmasked ephemeral or a hash of it. Act 1 sends it masked with
+        // the passphrase, so whoever has both can work out the mask.
         let ephem_pub_bytes = self.local_ephemeral.as_ref().unwrap().public_key().serialize();
-        eprintln!("🔍 Unmasked Ephemeral (33 bytes): {}", hex::encode(&ephem_pub_bytes));
         self.mix_hash(&ephem_pub_bytes);
-        eprintln!("🔍 Hash after ephemeral: {}", hex::encode(&self.handshake_digest));
         
-        // Mask ephemeral with SPAKE2
-        let masked_ephem = spake2_mask(
-            &self.local_ephemeral.as_ref().unwrap().public_key(),
-            &self.passphrase_entropy,
-        )?;
-        
-        // Act 1 message: [version, masked_ephemeral_pubkey, payload(optional)]
+        // Act 1 message: [version, ephemeral_pubkey, payload(optional)]
         let mut msg = vec![self.version];
-        msg.extend_from_slice(&masked_ephem.serialize());
+        match self.pattern {
+            // Mask ephemeral with SPAKE2
+            Pattern::Pairing => {
+                let masked_ephem = spake2_mask(&ephemeral.public_key(), &self.passphrase_entropy)?;
+                msg.extend_from_slice(&masked_ephem.serialize());
+            }
+            // e, es, ss
+            Pattern::Paired => {
+                msg.extend_from_slice(&ephem_pub_bytes);
+                let remote_static = self.remote_static.ok_or("Not paired")?;
+                let es = self.ecdh(&remote_static, &ephemeral)?;
+                self.mix_key(&es);
+                let ss = self.ecdh(&remote_static, &self.local_keypair)?;
+                self.mix_key(&ss);
+            }
+        }
 
         // HandshakeVersion1/2 include an encrypted payload (even if empty) in Act 1.
         // HandshakeVersion0 DOES NOT.
@@ -1744,6 +1828,9 @@ impl NoiseHandshakeState {
         if version > 2 {
             return Err(format!("Invalid handshake version: {}", version).into());
         }
+        if self.pattern == Pattern::Paired && version < 2 {
+            return Err(format!("Handshake version {} has no paired sessions", version).into());
+        }
         self.version = version;
         
         // Parse Act 2: [version, e, ee, s, es, encrypted_payload]
@@ -1751,6 +1838,9 @@ impl NoiseHandshakeState {
         // ee: ECDH(remote_ephemeral, local_ephemeral) - computed, not sent
         // s: server static key (encrypted, 49 bytes = 33 + 16 MAC)
         // es: ECDH(remote_static, local_ephemeral) - computed, not sent
+        //
+        // Once paired: [version, e, ee, se, encrypted_payload]
+        // se: ECDH(remote_ephemeral, local_static) - computed, not sent
         
         let mut offset = 1;
         
@@ -1778,60 +1868,61 @@ impl NoiseHandshakeState {
         )?;
         self.mix_key(&ee);
         
-        // Read encrypted static key (s)
-        // This is encrypted with the temp key derived so far
-        let encrypted_static_start = offset;
-        let encrypted_static_size = 49; // 33 bytes key + 16 bytes MAC
-        if encrypted_static_start + encrypted_static_size > data.len() {
-            return Err("Act 2 too short for encrypted static key".into());
+        if self.pattern == Pattern::Paired {
+            let se = self.ecdh(&self.remote_ephemeral.unwrap(), &self.local_keypair)?;
+            self.mix_key(&se);
+        } else {
+            // Read encrypted static key (s)
+            // This is encrypted with the temp key derived so far
+            let encrypted_static_start = offset;
+            let encrypted_static_size = 49; // 33 bytes key + 16 bytes MAC
+            if encrypted_static_start + encrypted_static_size > data.len() {
+                return Err("Act 2 too short for encrypted static key".into());
+            }
+            let encrypted_static = &data[offset..offset+encrypted_static_size];
+            offset += encrypted_static_size;
+        
+            // Decrypt static key
+            let static_key_bytes = self.decrypt_and_hash(encrypted_static)?;
+            let remote_static_pub = PublicKey::from_slice(&static_key_bytes)
+                .map_err(|e| format!("Invalid remote static key: {}", e))?;
+            self.remote_static = Some(remote_static_pub);
+        
+            // Compute es (ECDH with remote static)
+            let es = self.ecdh(
+                &self.remote_static.unwrap(),
+                self.local_ephemeral.as_ref().unwrap(),
+            )?;
+            self.mix_key(&es);
         }
-        let encrypted_static = &data[offset..offset+encrypted_static_size];
         
-        // Decrypt static key
-        let static_key_bytes = self.decrypt_and_hash(encrypted_static)?;
-        let remote_static_pub = PublicKey::from_slice(&static_key_bytes)
-            .map_err(|e| format!("Invalid remote static key: {}", e))?;
-        self.remote_static = Some(remote_static_pub);
-        
-        // Compute es (ECDH with remote static)
-        let es = self.ecdh(
-            &self.remote_static.unwrap(),
-            self.local_ephemeral.as_ref().unwrap(),
-        )?;
-        self.mix_key(&es);
-        
-        // Read and decrypt payload (if any) - this contains authentication data
-        offset += encrypted_static_size;
+        // Read and decrypt payload - this contains authentication data. It is always there,
+        // and its MAC is what proves that a paired node knows its static key.
         let auth_payload = if self.version == 0 {
             // Version 0: Fixed 500 byte payload
-            if offset + 516 <= data.len() {
-                Some(self.decrypt_and_hash(&data[offset..offset+516])?)
-            } else {
-                None
+            if offset + 516 > data.len() {
+                return Err("Act 2 too short for the payload".into());
             }
+            self.decrypt_and_hash(&data[offset..offset+516])?
         } else {
             // Version 1/2: Length-prefixed payload
-            if offset + 20 <= data.len() {
-                let len_bytes = self.decrypt_and_hash(&data[offset..offset+20])?;
-                let payload_len = u32::from_be_bytes(len_bytes[..4].try_into().unwrap()) as usize;
-                offset += 20;
-                if offset + payload_len + 16 <= data.len() {
-                    Some(self.decrypt_and_hash(&data[offset..offset+payload_len+16])?)
-                } else {
-                    None
-                }
-            } else {
-                None
+            if offset + 20 > data.len() {
+                return Err("Act 2 too short for the payload length".into());
             }
+            let len_bytes = self.decrypt_and_hash(&data[offset..offset+20])?;
+            let payload_len = u32::from_be_bytes(len_bytes[..4].try_into().unwrap()) as usize;
+            offset += 20;
+            if data.len() - offset < payload_len + 16 {
+                return Err("Act 2 too short for the payload".into());
+            }
+            self.decrypt_and_hash(&data[offset..offset+payload_len+16])?
         };
         
         // Store authentication data from Act 2 payload
-        if let Some(payload) = auth_payload {
-            let auth_str = String::from_utf8_lossy(&payload).to_string();
-            // Never log auth_str — it is the session credential sent as gRPC metadata.
-            eprintln!("🔐 Received authentication data in Act 2 ({} bytes)", auth_str.len());
-            self.auth_data = Some(auth_str);
-        }
+        let auth_str = String::from_utf8_lossy(&auth_payload).to_string();
+        // Never log auth_str — it is the session credential sent as gRPC metadata.
+        eprintln!("🔐 Received authentication data in Act 2 ({} bytes)", auth_str.len());
+        self.auth_data = Some(auth_str);
         
         Ok(())
     }
@@ -1884,10 +1975,6 @@ impl NoiseHandshakeState {
         
         // As initiator: first 32 bytes = send, second 32 bytes = recv
         Ok((send_key, recv_key))
-    }
-    
-    fn remote_static(&self) -> Option<PublicKey> {
-        self.remote_static
     }
     
     fn mix_hash(&mut self, data: &[u8]) {
@@ -2014,7 +2101,7 @@ fn spake2_mask(e: &PublicKey, passphrase_entropy: &[u8]) -> Result<PublicKey, Bo
 
 impl LNCMailbox {
 
-    /// Perform Noise XX handshake with SPAKE2 masking over GoBN connection
+    /// Perform the Noise handshake over GoBN connection
     async fn perform_noise_handshake(
         &mut self,
         gobn: &mut GoBNConnection,
@@ -2077,38 +2164,28 @@ impl LNCMailbox {
             self.auth_data = Some(auth_data);
         }
         
-        // Act 3: Send our static key and complete handshake
-        eprintln!("📤 Noise Act 3: Sending static key...");
-        let act3_msg = state.act3()?;
-        gobn.write_msg(&act3_msg).await?;
-        gobn.flush().await?;
+        // Act 3: Send our static key and complete handshake. Once paired, the node has it.
+        if state.pattern == Pattern::Pairing {
+            eprintln!("📤 Noise Act 3: Sending static key...");
+            let act3_msg = state.act3()?;
+            gobn.write_msg(&act3_msg).await?;
+            gobn.flush().await?;
+        }
         
-        // Get remote static key before splitting (split takes ownership)
-        let remote_pub = state.remote_static();
+        // From version 2 on, the node expects the static keys from now on.
+        if state.version >= 2 {
+            self.paired_with = state.remote_static;
+        }
         
         // Split handshake and initialize cipher
+        let chaining_key = state.chaining_key;
         let (send_key, recv_key) = state.split()?;
         
-        // Initialize the ciphers with the respective keys
-        let send_cipher = ChaCha20Poly1305::new(&send_key.into());
-        let recv_cipher = ChaCha20Poly1305::new(&recv_key.into());
-        
-        self.send_cipher = Some(send_cipher);
-        self.recv_cipher = Some(recv_cipher);
-        
-        // Store keys so we can recreate ciphers on clone
-        self.send_key = Some(send_key);
-        self.recv_key = Some(recv_key);
+        // Initialize the ciphers with the respective keys. The first rotation is salted
+        // with the chaining key.
+        self.send_cipher = Some(TransportCipher::new(chaining_key, send_key));
+        self.recv_cipher = Some(TransportCipher::new(chaining_key, recv_key));
         self.shared_secret = Some(send_key); // Keep for compatibility
-        
-        // Reset nonces
-        self.send_nonce = 0;
-        self.recv_nonce = 0;
-        
-        // Store remote public key
-        if let Some(remote_pub) = remote_pub {
-            self.remote_public = Some(remote_pub);
-        }
         
         // CRITICAL FIX: Clear the Act 1 cache now that handshake is complete
         // This prevents the client from resending Act 1 every time it receives a ping
@@ -2160,18 +2237,13 @@ impl Clone for LNCMailbox {
             stretched_passphrase: self.stretched_passphrase.clone(),
             stream_id: self.stream_id.clone(),
             local_keypair: self.local_keypair,
-            remote_public: self.remote_public,
+            paired_with: self.paired_with,
             shared_secret: self.shared_secret,
             mailbox_server: self.mailbox_server.clone(),
-            // Recreate ciphers from stored keys
-            send_cipher: self.send_key.map(|key| ChaCha20Poly1305::new(&key.into())),
-            recv_cipher: self.recv_key.map(|key| ChaCha20Poly1305::new(&key.into())),
-            send_key: self.send_key,
-            recv_key: self.recv_key,
-            send_nonce: self.send_nonce,
-            recv_nonce: self.recv_nonce,
+            send_cipher: self.send_cipher.clone(),
+            recv_cipher: self.recv_cipher.clone(),
             auth_data: self.auth_data.clone(),
-            connection: None,
+            connection: Weak::new(),
         }
     }
 }
@@ -2180,6 +2252,8 @@ impl Clone for LNCMailbox {
 pub struct MailboxConnection {
     // GoBN connection handles all the transport logic (ACKs, PINGs, MsgData wrapping)
     gobn: Arc<Mutex<GoBNConnection>>,
+    // Not behind the lock above, which a stuck write holds on to
+    last_packet: LastPacket,
     mailbox: Arc<Mutex<LNCMailbox>>,
     
     // Buffering for AsyncRead/AsyncWrite implementation
@@ -2193,7 +2267,7 @@ pub struct MailboxConnection {
     
     // Track if we're currently reading to avoid spawning multiple read tasks
     reading: Arc<Mutex<bool>>,
-    // Store read error if one occurred
+    // Error that ended the session. The next read returns it.
     read_error: Arc<Mutex<Option<String>>>,
     // Track if we're currently writing
     writing: Arc<Mutex<bool>>,
@@ -2202,6 +2276,21 @@ pub struct MailboxConnection {
 }
 
 impl MailboxConnection {
+    fn new(gobn: GoBNConnection, mailbox: LNCMailbox) -> Self {
+        Self {
+            last_packet: Arc::clone(&gobn.last_packet),
+            gobn: Arc::new(Mutex::new(gobn)),
+            mailbox: Arc::new(Mutex::new(mailbox)),
+            read_buffer: Arc::new(Mutex::new(Vec::new())),
+            write_buffer: Arc::new(Mutex::new(Vec::new())),
+            encrypted_buffer: Arc::new(Mutex::new(Vec::new())),
+            reading: Arc::new(Mutex::new(false)),
+            read_error: Arc::new(Mutex::new(None)),
+            writing: Arc::new(Mutex::new(false)),
+            http2_ready: Arc::new(Mutex::new(false)),
+        }
+    }
+    
     /// Initialize HTTP/2 by forcing the SETTINGS exchange to complete
     pub async fn initialize_http2(&self) -> Result<(), Box<dyn Error + Send + Sync>> {
         eprintln!("🔄 Initializing HTTP/2 connection...");
@@ -2281,6 +2370,18 @@ impl MailboxConnection {
     }
 }
 
+impl Drop for MailboxConnection {
+    fn drop(&mut self) {
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let gobn = Arc::clone(&self.gobn);
+            runtime.spawn(async move {
+                let close = async { gobn.lock().await.close().await };
+                let _ = tokio::time::timeout(Duration::from_secs(5), close).await;
+            });
+        }
+    }
+}
+
 // Implement AsyncRead for MailboxConnection
 impl tokio::io::AsyncRead for MailboxConnection {
     fn poll_read(
@@ -2343,6 +2444,7 @@ impl tokio::io::AsyncRead for MailboxConnection {
         let encrypted_buf_arc = Arc::clone(&this.encrypted_buffer);
         let reading_flag = Arc::clone(&this.reading);
         let error_arc = Arc::clone(&this.read_error);
+        let last_packet = Arc::clone(&this.last_packet);
         
         let waker = cx.waker().clone();
         tokio::spawn(async move {
@@ -2364,6 +2466,10 @@ impl tokio::io::AsyncRead for MailboxConnection {
                     Err(_timeout) => {
                         // Timeout - couldn't get lock or no data available
                         // This is normal, just wake and retry later
+                        let silence = last_packet.lock().unwrap().elapsed();
+                        if silence > MAX_SILENCE {
+                            return Err(format!("No packet from the node for {} seconds", silence.as_secs()).into());
+                        }
                         return Ok(());
                     }
                 };
@@ -2403,9 +2509,7 @@ impl tokio::io::AsyncRead for MailboxConnection {
                     let encrypted_data = enc_buf.clone();
                     let enc_buf_len_before = enc_buf.len();
                     
-                    // Save the current nonces before attempting decryption
                     let mut mailbox_guard = mailbox.lock().await;
-                    let recv_nonce_before = mailbox_guard.recv_nonce;
                     
                     match mailbox_guard.decrypt(&encrypted_data) {
                         Ok(decrypted) => {
@@ -2439,17 +2543,12 @@ impl tokio::io::AsyncRead for MailboxConnection {
                             // Incomplete frame - need more data
                             if e.to_string().contains("Incomplete message") {
                                 eprintln!("   ⏳ Incomplete frame, waiting for more data");
-                                
-                                // CRITICAL: Restore the nonce since we didn't successfully complete the operation
-                                mailbox_guard.recv_nonce = recv_nonce_before;
-                                eprintln!("   🔄 Restored recv_nonce to {} (was incremented during failed attempt)", recv_nonce_before);
-                                
                                 break;
                             } else {
                                 // Real decryption error - could be connection closing or corrupted data
                                 eprintln!("   ❌ Decryption error: {}", e);
                                 eprintln!("   📊 Encrypted buffer: {} bytes", enc_buf.len());
-                                eprintln!("   🔢 Buffer length: {}, Nonce before: {}, Nonce after: {}", enc_buf_len_before, recv_nonce_before, mailbox_guard.recv_nonce);
+                                eprintln!("   🔢 Buffer length: {}", enc_buf_len_before);
                                 
                                 // Check if this might be a connection close or error message
                                 // If buffer is very small (< 18 bytes), it's not a valid Noise frame
@@ -2600,11 +2699,6 @@ fn parse_settings_frame(payload: &[u8], flags: u8) {
 fn parse_headers_frame(payload: &[u8], flags: u8) {
     // Never log HEADERS contents — they carry the gRPC session auth credential.
     eprintln!("   📨 HEADERS frame payload: {} bytes, flags=0x{:02x}", payload.len(), flags);
-    
-    // Try to find recognizable patterns
-    if let Ok(s) = std::str::from_utf8(payload) {
-        eprintln!("   📨 As string: {}", s.chars().take(200).collect::<String>());
-    }
 }
 
 // Implement AsyncWrite for MailboxConnection  
@@ -2685,6 +2779,7 @@ impl tokio::io::AsyncWrite for MailboxConnection {
         let mailbox = Arc::clone(&this.mailbox);
         let writing = Arc::clone(&this.writing);
         let http2_ready_arc = Arc::clone(&this.http2_ready);
+        let error_arc = Arc::clone(&this.read_error);
         let waker = cx.waker().clone();
         
         tokio::spawn(async move {
@@ -2719,6 +2814,8 @@ impl tokio::io::AsyncWrite for MailboxConnection {
             
             if let Err(e) = result {
                 eprintln!("❌ Error in poll_flush: {}", e);
+                // These bytes are lost. End the session, or the call would wait for an answer to them.
+                *error_arc.lock().await = Some(e.to_string());
             } else {
                 eprintln!("✅ poll_flush task completed successfully");
             }
@@ -2738,7 +2835,18 @@ impl tokio::io::AsyncWrite for MailboxConnection {
 }
 
 #[cfg(test)]
-mod tests {
+impl LNCMailbox {
+    /// A connection that looks established, but whose node never answers.
+    pub(crate) async fn connect_without_node(&mut self) -> Arc<Mutex<MailboxConnection>> {
+        self.send_cipher = Some(TransportCipher::new([0; 32], [0; 32]));
+        let (write, read) = self.try_connect_endpoint(&self.mailbox_send_url()).await.unwrap();
+        let gobn = GoBNConnection::new(write, read, String::new());
+        Arc::new(Mutex::new(MailboxConnection::new(gobn, self.clone())))
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
     use super::*;
 
     // (ephemeral pubkey, stretched passphrase entropy, masked pubkey), computed
@@ -2797,5 +2905,293 @@ mod tests {
             let remote = PublicKey::from_slice(&hex::decode(remote_hex).unwrap()).unwrap();
             assert_eq!(hex::encode(state.ecdh(&remote, &keypair).unwrap()), shared_hex);
         }
+    }
+
+    /// A listener for a pretend relay, and its URL.
+    pub(crate) async fn bind_relay() -> (tokio::net::TcpListener, String) {
+        loop {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}", listener.local_addr().unwrap());
+            // mailbox_base_url() strips ":443" anywhere, so avoid ports 443xx.
+            if !url.contains(":443") {
+                return (listener, url);
+            }
+        }
+    }
+
+    const TEST_ENTROPY: &str = "000102030405060708090a0b0c0d";
+
+    /// A mailbox for `relay` that skips the slow scrypt step.
+    pub(crate) fn test_mailbox(relay: String) -> LNCMailbox {
+        let data = parse_pairing_phrase_from_entropy(TEST_ENTROPY).unwrap();
+        let mut mailbox = LNCMailbox::new(data, Some(relay)).unwrap();
+        mailbox.stretched_passphrase = Some(vec![0x42; 32]);
+        mailbox
+    }
+
+    // Prints what `handshake_keeps_secrets_out_of_logs_and_errors` looks for. That test
+    // runs this one in a child process, to read what really ends up on stderr.
+    #[tokio::test]
+    #[ignore = "run by handshake_keeps_secrets_out_of_logs_and_errors"]
+    async fn handshake_log_probe() {
+        let keypair = Keypair::from_seckey_slice(&Secp256k1::new(), &[0x11; 32]).unwrap();
+        let mut state = NoiseHandshakeState::new(&keypair, vec![0x42; 32]).unwrap();
+        state.act1().unwrap();
+        let ephemeral = state.local_ephemeral.unwrap().public_key();
+        println!("ephemeral={}", hex::encode(ephemeral.serialize()));
+
+        // A relay whose first message on the stream is a leftover FIN.
+        let (listener, url) = bind_relay().await;
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                    while let Some(Ok(Message::Text(text))) = ws.next().await {
+                        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+                        // Only the receive subscription has a top-level stream_id.
+                        if let Some(sid) = json["stream_id"].as_str() {
+                            // "BQ==" is base64 for 0x05, a GoBN FIN.
+                            let reply = format!(
+                                r#"{{"result":{{"desc":{{"stream_id":"{}"}},"msg":"BQ=="}}}}"#,
+                                sid
+                            );
+                            ws.send(Message::Text(reply)).await.unwrap();
+                        }
+                    }
+                });
+            }
+        });
+        let error = test_mailbox(url).connect().await.err().expect("a FIN is not a SYN");
+        println!("error={}", error);
+    }
+
+    // The ephemeral undoes the passphrase mask on Act 1, and the stream ID lets anyone
+    // take the client's place at the relay.
+    #[test]
+    fn handshake_keeps_secrets_out_of_logs_and_errors() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "lnc::tests::handshake_log_probe", "--ignored", "--nocapture"])
+            .output()
+            .unwrap();
+        let printed = String::from_utf8_lossy(&out.stdout);
+        let log = String::from_utf8_lossy(&out.stderr);
+        let value = |name: &str| {
+            let line = printed.lines().find_map(|line| line.split_once(name));
+            line.unwrap_or_else(|| panic!("the probe did not print {name}: {log}")).1.trim()
+        };
+
+        assert!(!log.contains(value("ephemeral=")), "logged the unmasked ephemeral");
+        let sid = derive_stream_id(&hex::decode(TEST_ENTROPY).unwrap());
+        let sid = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &sid);
+        assert!(!log.contains(&sid), "logged the stream ID");
+        assert!(!value("error=").contains(&sid), "returned the stream ID to the caller");
+    }
+
+    #[tokio::test]
+    async fn read_msg_limits_the_size_of_a_message() {
+        // The largest frame a node may send, and one byte more.
+        for (size, accepted) in [(MAX_MSGDATA_SIZE, true), (MAX_MSGDATA_SIZE + 1, false)] {
+            let (listener, url) = bind_relay().await;
+            tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                let mut message = vec![0u8; size];
+                message[1..5].copy_from_slice(&((size - 5) as u32).to_be_bytes());
+                let chunks: Vec<&[u8]> = message.chunks(32 * 1024).collect();
+                for (i, chunk) in chunks.iter().enumerate() {
+                    let last = i == chunks.len() - 1;
+                    let packet = create_gbn_data_packet(i as u8, last, false, chunk);
+                    if ws.send(Message::Binary(packet)).await.is_err() {
+                        return; // the client hung up
+                    }
+                }
+                while let Some(Ok(_)) = ws.next().await {}
+            });
+
+            let (ws, _) = connect_async(url.as_str()).await.unwrap();
+            let (write, read) = ws.split();
+            let mut gobn = GoBNConnection::new(write, read, String::new());
+            let message = gobn.read_msg().await.map(|message| message.len());
+            if accepted {
+                assert_eq!(message.unwrap(), size - 5);
+            } else {
+                assert!(message.is_err(), "accepted a message of {size} bytes");
+            }
+        }
+    }
+
+    // "transport-message" test from BOLT #8 Appendix A. lightning-node-connect frames and
+    // rotates the same way, so these cover both. Messages 500 and 1000 are the first ones
+    // after each key was used 1000 times (twice per message).
+    #[test]
+    fn transport_matches_bolt8_vectors_across_key_rotations() {
+        let bytes32 = |hex: &str| <[u8; 32]>::try_from(hex::decode(hex).unwrap()).unwrap();
+        let ck = bytes32("919219dbb2920afa8db80f9a51787a840bcf111ed8d588caf9ab4be716e42b01");
+        let sk = bytes32("969ab31b4d288cedf6218839b27a3e2140827047f2c0f01bf5c04435d43511a9");
+        let vectors = [
+            (0, "cf2b30ddf0cf3f80e7c35a6e6730b59fe802473180f396d88a8fb0db8cbcf25d2f214cf9ea1d95"),
+            (1, "72887022101f0b6753e0c7de21657d35a4cb2a1f5cde2650528bbc8f837d0f0d7ad833b1a256a1"),
+            (500, "178cb9d7387190fa34db9c2d50027d21793c9bc2d40b1e14dcf30ebeeeb220f48364f7a4c68bf8"),
+            (501, "1b186c57d44eb6de4c057c49940d79bb838a145cb528d6e8fd26dbe50a60ca2c104b56b60e45bd"),
+            (1000, "4a2f3cc3b5e78ddb83dcb426d9863d9d9a723b0337c89dd0b005d89f8d3c05c52b76b29b740f09"),
+            (1001, "2ecd8c8a5629d0d02ab457a0fdd0f7b90a192cd46be5ecb6ca570bfc5e268338b1a16cf4ef2d36"),
+        ];
+
+        let mut node = test_mailbox(String::new());
+        node.send_cipher = Some(TransportCipher::new(ck, sk));
+        let mut client = test_mailbox(String::new());
+        client.recv_cipher = Some(TransportCipher::new(ck, sk));
+        for i in 0..=1001 {
+            let frame = node.encrypt(b"hello").unwrap();
+            if let Some((_, expected)) = vectors.iter().find(|(message, _)| *message == i) {
+                assert_eq!(hex::encode(&frame), *expected, "message {i}");
+            }
+            // A frame can arrive in pieces, also right before a rotation.
+            let error = client.decrypt(&frame[..20]).unwrap_err().to_string();
+            assert!(error.contains("Incomplete message"), "{error}");
+            assert_eq!(client.decrypt(&frame).unwrap(), b"hello", "message {i}");
+        }
+    }
+    /// A relay that accepts every WebSocket and never says anything.
+    pub(crate) async fn silent_relay() -> String {
+        let (listener, url) = bind_relay().await;
+        tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((tcp, _)) = listener.accept().await {
+                open.push(tokio_tungstenite::accept_async(tcp).await.unwrap());
+            }
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn connecting_gives_up_on_a_silent_relay() {
+        let url = silent_relay().await;
+        let connecting = async { test_mailbox(url).connect().await.map(|_| ()) };
+        let outcome = tokio::time::timeout(CONNECT_DEADLINE * 5, connecting).await;
+        let error = outcome.expect("still waiting for the relay").unwrap_err();
+        assert!(error.to_string().contains("No LNC session"), "{error}");
+    }
+    type RelaySocket = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
+
+    async fn accept_socket(listener: &tokio::net::TcpListener) -> RelaySocket {
+        let (tcp, _) = listener.accept().await.unwrap();
+        tokio_tungstenite::accept_async(tcp).await.unwrap()
+    }
+
+    /// The next message the client sent: the stream it is for, and the GoBN packet.
+    async fn next_packet(socket: &mut RelaySocket) -> (String, Vec<u8>) {
+        let frame = socket.next().await.unwrap().unwrap().into_text().unwrap();
+        let json: serde_json::Value = serde_json::from_str(&frame).unwrap();
+        let packet = json["msg"].as_str().unwrap();
+        let packet = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, packet);
+        (json["desc"]["stream_id"].as_str().unwrap().to_string(), packet.unwrap())
+    }
+
+    /// The node's side of Act 1 and 2, with one key as both its static and ephemeral key.
+    /// `node` starts out like the client's state, with the two static keys swapped.
+    fn answer_act1(act1: &[u8], node: &mut NoiseHandshakeState, stretched: &[u8]) -> Vec<u8> {
+        let secp = Secp256k1::new();
+        let keys = node.local_keypair;
+        let node_pub = keys.public_key();
+        let mut act2 = vec![act1[0]];
+        act2.extend_from_slice(&node_pub.serialize());
+
+        let sent = PublicKey::from_slice(&act1[1..34]).unwrap();
+        if node.pattern == Pattern::Pairing {
+            // Unmask e = me - N*pw, where N*pw = mask(X) - X for any point X.
+            let n_pw = spake2_mask(&node_pub, stretched).unwrap().combine(&node_pub.negate(&secp)).unwrap();
+            let e = sent.combine(&n_pw.negate(&secp)).unwrap();
+            node.mix_hash(&e.serialize());
+            node.decrypt_and_hash(&act1[34..]).unwrap();
+            node.mix_hash(&node_pub.serialize());
+            let shared = node.ecdh(&e, &keys).unwrap(); // ee, and also es
+            node.mix_key(&shared);
+            act2.extend(node.encrypt_and_hash(&node_pub.serialize()));
+            node.mix_key(&shared);
+        } else {
+            node.mix_hash(&sent.serialize());
+            let es = node.ecdh(&sent, &keys).unwrap(); // and also ee
+            node.mix_key(&es);
+            let ss = node.ecdh(&node.remote_static.unwrap(), &keys).unwrap(); // and also se
+            node.mix_key(&ss);
+            node.decrypt_and_hash(&act1[34..]).unwrap();
+            node.mix_hash(&node_pub.serialize());
+            node.mix_key(&es);
+            node.mix_key(&ss);
+        }
+        let auth = b"Macaroon: 00";
+        act2.extend(node.encrypt_and_hash(&(auth.len() as u32).to_be_bytes()));
+        act2.extend(node.encrypt_and_hash(auth));
+        act2
+    }
+
+    /// Plays relay and node for one session, up to the first message from the client.
+    /// Returns the stream it came on, the message, and the client's static key.
+    async fn serve_session(listener: &tokio::net::TcpListener, mut node: NoiseHandshakeState) -> (String, Vec<u8>, PublicKey) {
+        let mut from_client = accept_socket(listener).await;
+        let (stream, syn) = next_packet(&mut from_client).await;
+        assert_eq!(syn[0], GBN_MSG_SYN);
+        let mut to_client = accept_socket(listener).await;
+        to_client.next().await.unwrap().unwrap(); // subscription
+        to_client.send(Message::Binary(create_gbn_syn(GBN_N))).await.unwrap();
+        next_packet(&mut from_client).await; // SYNACK
+
+        // 9 = GoBN DATA header (4) + MsgData header (5)
+        let act1 = next_packet(&mut from_client).await.1;
+        let act2 = answer_act1(&act1[9..], &mut node, &[0x42; 32]);
+        let mut msgdata = vec![0u8];
+        msgdata.extend_from_slice(&(act2.len() as u32).to_be_bytes());
+        msgdata.extend_from_slice(&act2);
+        to_client.send(Message::Binary(create_gbn_data_packet(0, true, false, &msgdata))).await.unwrap();
+        next_packet(&mut from_client).await; // ACK
+
+        if node.pattern == Pattern::Pairing {
+            let act3 = next_packet(&mut from_client).await.1[9..].to_vec();
+            let client = node.decrypt_and_hash(&act3[1..50]).unwrap();
+            node.remote_static = Some(PublicKey::from_slice(&client).unwrap());
+            let se = node.ecdh(&node.remote_static.unwrap(), &node.local_keypair).unwrap();
+            node.mix_key(&se);
+            node.decrypt_and_hash(&act3[50..]).unwrap();
+        }
+        let client = node.remote_static.unwrap();
+        let salt = node.chaining_key;
+        let (from_client_key, _) = node.split().unwrap();
+        let mut mailbox = test_mailbox(String::new());
+        mailbox.recv_cipher = Some(TransportCipher::new(salt, from_client_key));
+        let frame = next_packet(&mut from_client).await.1[9..].to_vec();
+        let message = mailbox.decrypt(&frame).unwrap();
+        // The session ends with a FIN, so that the node can take the next one.
+        assert_eq!(next_packet(&mut from_client).await.1, create_gbn_fin());
+        (stream, message, client)
+    }
+
+    // lightning-node-connect accepts the passphrase once. Later sessions use the static keys
+    // from the first one, on a stream derived from them.
+    #[tokio::test]
+    async fn second_session_uses_the_paired_keys() {
+        let (listener, url) = bind_relay().await;
+        let node_keys = Keypair::from_seckey_slice(&Secp256k1::new(), &[0x21; 32]).unwrap();
+        let node = tokio::spawn(async move {
+            let state = NoiseHandshakeState::new(&node_keys, vec![0x42; 32]).unwrap();
+            let first = serve_session(&listener, state).await;
+            // The responder hashes the initiator's key first, like the initiator itself.
+            let mut state = NoiseHandshakeState::with_pattern(Pattern::Paired, &node_keys, Vec::new()).unwrap();
+            state.mix_hash(&first.2.serialize());
+            state.mix_hash(&node_keys.public_key().serialize());
+            state.remote_static = Some(first.2);
+            let second = serve_session(&listener, state).await;
+            (first, second)
+        });
+
+        let mut mailbox = test_mailbox(url);
+        for message in [b"first", b"again"] {
+            let connection = mailbox.get_connection().await.unwrap();
+            assert!(Arc::ptr_eq(&connection, &mailbox.get_connection().await.unwrap()));
+            connection.lock().await.send_encrypted(message).await.unwrap();
+        }
+        let (first, second) = node.await.unwrap();
+        assert_eq!((&first.1[..], &second.1[..]), (&b"first"[..], &b"again"[..]));
+        assert_ne!(first.0, second.0, "the second session used the passphrase's stream");
     }
 }
