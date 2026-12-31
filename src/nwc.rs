@@ -40,6 +40,18 @@ impl NWCWrapper {
     }
 }
 
+/// Whether the wallet says that an invoice is paid.
+///
+/// Settlement comes from the wallet's status, never from the presence of a preimage: the
+/// wallet minted this invoice, so it has known the preimage since before anyone paid it. The
+/// time only counts without a state, and some wallets send 0 until the invoice is paid.
+fn is_settled(state: Option<TransactionState>, settled_at: Option<Timestamp>) -> bool {
+    match state {
+        Some(state) => state == TransactionState::Settled,
+        None => settled_at.is_some_and(|time| !time.is_zero()),
+    }
+}
+
 impl lnclient::LNClient for NWCWrapper {
     fn add_invoice(
         &self,
@@ -56,10 +68,11 @@ impl lnclient::LNClient for NWCWrapper {
     > {
         let client = Arc::clone(&self.client);
         Box::pin(async move {
-            let client = client.lock().await;
+            // Clones share the relay connection, and match replies to their requests.
+            let client = client.lock().await.clone();
 
             let params = MakeInvoiceRequest {
-                amount: invoice.value_msat as u64,
+                amount: u64::try_from(invoice.value_msat)?,
                 description: None,
                 description_hash: None,
                 expiry: None,
@@ -112,7 +125,8 @@ impl lnclient::LNClient for NWCWrapper {
     > {
         let client = Arc::clone(&self.client);
         Box::pin(async move {
-            let client = client.lock().await;
+            // Clones share the relay connection, and match replies to their requests.
+            let client = client.lock().await.clone();
 
             let request = LookupInvoiceRequest {
                 payment_hash: Some(hex::encode(&payment_hash)),
@@ -123,10 +137,7 @@ impl lnclient::LNClient for NWCWrapper {
                 .await
                 .map_err(|e| format!("NWC lookup_invoice failed: {:?}", e))?;
 
-            // Settlement comes from the wallet's status, never from the presence
-            // of a preimage: the wallet minted this invoice, so it has known the
-            // preimage since before anyone paid it.
-            if res.state != Some(TransactionState::Settled) && res.settled_at.is_none() {
+            if !is_settled(res.state, res.settled_at) {
                 return Ok(None);
             }
 
@@ -139,5 +150,50 @@ impl lnclient::LNClient for NWCWrapper {
                 None => Err("NWC invoice settled but preimage missing".into()),
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn pending_calls_leave_the_client_to_others() {
+        use crate::lnclient::LNClient;
+
+        // Connecting works, but nobody answers.
+        let relay = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let uri = format!(
+            "nostr+walletconnect://b889ff5b1513b641e2a139f661a661364979c5beee91842f8f0ef42ab558e9d4?relay=ws://{}&secret={}",
+            relay.local_addr().unwrap(),
+            "11".repeat(32)
+        );
+        let client = NostrWalletConnect::new(NostrWalletConnectUri::parse(&uri).unwrap());
+        let nwc = NWCWrapper { client: Arc::new(Mutex::new(client)) };
+
+        let invoice = tokio::spawn(nwc.add_invoice(Default::default()));
+        let lookup = tokio::spawn(nwc.lookup_invoice(vec![0; 32]));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!invoice.is_finished() && !lookup.is_finished());
+        assert!(nwc.client.try_lock().is_ok(), "everyone else waits for these calls");
+    }
+
+    #[test]
+    fn state_decides_whether_an_invoice_is_paid() {
+        // As the wallet sends it
+        for (status, paid) in [
+            (r#""state": "settled", "settled_at": 1700000000"#, true),
+            (r#""state": "settled""#, true),
+            (r#""settled_at": 1700000000"#, true),
+            (r#""state": "pending", "settled_at": 1700000000"#, false),
+            (r#""state": "expired", "settled_at": 0"#, false),
+            (r#""state": "accepted""#, false),
+            (r#""settled_at": 0"#, false),
+            (r#""preimage": "00""#, false),
+        ] {
+            let reply = format!(r#"{{{status}, "payment_hash": "00", "created_at": 1700000000}}"#);
+            let reply: LookupInvoiceResponse = serde_json::from_str(&reply).unwrap();
+            assert_eq!(is_settled(reply.state, reply.settled_at), paid, "{status}");
+        }
     }
 }

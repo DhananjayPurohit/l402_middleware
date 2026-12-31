@@ -7,6 +7,7 @@ use rocket::Request;
 use dotenvy::dotenv;
 use std::env;
 use std::sync::Arc;
+use std::time::Duration;
 use reqwest::Client;
 
 use l402_middleware::{l402, lnclient, lnd, lnurl, nwc, cln, bolt12, eclair, middleware};
@@ -25,6 +26,7 @@ pub struct FiatRateConfig {
 
 impl FiatRateConfig {
      // Converts fiat amount to BTC equivalent in millisats. Customization possible for different API endpoints.
+    // Returns 0 if there is no price, and then the middleware answers with an error instead of an invoice.
     pub async fn fiat_to_btc_amount_func(&self) -> i64 {
         // Return the minimum sats if the amount is invalid.
         if self.amount <= 0.0 {
@@ -32,22 +34,32 @@ impl FiatRateConfig {
         }
 
         // API request to get BTC equivalent of the fiat amount.
+        // Every request without a token gets here, so cache the rate if you expect many.
         let url = format!(
             "https://blockchain.info/tobtc?currency={}&value={}",
             self.currency, self.amount
         );
 
-        match Client::new().get(&url).send().await {
-            Ok(res) => {
-                let body = res.text().await.unwrap_or_else(|_| MIN_SATS_TO_BE_PAID.to_string());
-                match body.parse::<f64>() {
-                    Ok(amount_in_btc) => ((SATS_PER_BTC as f64 * amount_in_btc) * MSAT_PER_SAT as f64) as i64,
-                    Err(_) => MIN_SATS_TO_BE_PAID * MSAT_PER_SAT,
-                }
+        match fetch(&url).await {
+            Ok(body) => btc_to_msat(&body).unwrap_or(0),
+            Err(error) => {
+                eprintln!("Exchange rate lookup failed: {}", error);
+                0
             }
-            Err(_) => MIN_SATS_TO_BE_PAID * MSAT_PER_SAT,
         }
     }
+}
+
+async fn fetch(url: &str) -> reqwest::Result<String> {
+    let client = Client::builder().timeout(Duration::from_secs(10)).build()?;
+    client.get(url).send().await?.error_for_status()?.text().await
+}
+
+// The amount in millisats, or None if the API sent anything but a positive number.
+fn btc_to_msat(amount_in_btc: &str) -> Option<i64> {
+    let amount: f64 = amount_in_btc.trim().parse().ok()?;
+    let msat = (amount * SATS_PER_BTC as f64 * MSAT_PER_SAT as f64).round();
+    (msat.is_finite() && msat > 0.0).then_some(msat as i64)
 }
 
 // Function to add caveats, can customize it based on authentication needs
@@ -96,6 +108,11 @@ fn protected(l402_info: l402::L402Info) -> (Status, Json<Response>) {
     (status, Json(response))
 }
 
+// A variable that is set but left blank, as in .env_example, counts as unset.
+fn optional_env(name: &str) -> Option<String> {
+    env::var(name).ok().filter(|value| !value.trim().is_empty())
+}
+
 #[launch]
 pub async fn rocket() -> rocket::Rocket<rocket::Build> {
      // Load environment variables from .env file
@@ -123,8 +140,8 @@ pub async fn rocket() -> rocket::Rocket<rocket::Build> {
         },
         "LND" => {
             // Check if using LNC
-            let lnc_pairing_phrase = env::var("LNC_PAIRING_PHRASE").ok();
-            let lnc_mailbox_server = env::var("LNC_MAILBOX_SERVER").ok();
+            let lnc_pairing_phrase = optional_env("LNC_PAIRING_PHRASE");
+            let lnc_mailbox_server = optional_env("LNC_MAILBOX_SERVER");
             
             // Configure based on connection type
             let lnd_options = if lnc_pairing_phrase.is_some() {
@@ -143,7 +160,7 @@ pub async fn rocket() -> rocket::Rocket<rocket::Build> {
                     address: Some(env::var("LND_ADDRESS").expect("LND_ADDRESS not found in .env")),
                     macaroon_file: Some(env::var("MACAROON_FILE_PATH").expect("MACAROON_FILE_PATH not found in .env")),
                     cert_file: Some(env::var("CERT_FILE_PATH").expect("CERT_FILE_PATH not found in .env")),
-                    socks5_proxy: env::var("SOCKS5_PROXY").ok(), // Optional: e.g., "127.0.0.1:9050" for Tor
+                    socks5_proxy: optional_env("SOCKS5_PROXY"), // Optional: e.g., "127.0.0.1:9050" for Tor
                     lnc_pairing_phrase: None,
                     lnc_mailbox_server: None,
                 }
@@ -270,6 +287,24 @@ mod tests {
 
 	const TEST_PREIMAGE_INVALID: &str = "fbe9ac25c04e14b10177514e2d57b0e39224e70277ac1a2cd23c28e58cd4ea35";
 
+    #[test]
+    fn only_a_positive_number_is_a_price() {
+        for (reply, price) in [
+            ("0.0000001", Some(10_000)),
+            ("1.0E-7\n", Some(10_000)),
+            ("0.5", Some(50_000_000_000)),
+            ("0", None),
+            ("0.0", None),
+            ("-1", None),
+            ("NaN", None),
+            ("inf", None),
+            ("", None),
+            ("<html>Too many requests</html>", None),
+        ] {
+            assert_eq!(super::btc_to_msat(reply), price, "{reply:?}");
+        }
+    }
+
     #[rocket::async_test]
     async fn test_free_route() {
         let client = Client::tracked(rocket().await).await.expect("valid rocket instance");
@@ -354,8 +389,7 @@ mod tests {
         assert_eq!(response.status(), Status::InternalServerError);
 
         let mac = utils::get_macaroon_from_string(TEST_MACAROON_VALID.to_string()).unwrap();
-        let macaroon_id = mac.identifier().clone();
-        let macaroon_id_hex = hex::encode(macaroon_id.0);
+        let macaroon_id_hex = hex::encode(mac.identifier());
         let preimage = utils::get_preimage_from_string(TEST_PREIMAGE_INVALID.to_string()).unwrap();
         let payment_hash: PaymentHash = PaymentHash::from(preimage);
         let payment_hash_hex = hex::encode(payment_hash.0);
