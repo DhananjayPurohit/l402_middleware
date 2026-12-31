@@ -143,7 +143,7 @@ impl RequestBinding {
     /// that are present — a token minted before the binding existed (no
     /// `McpTool` at all) would pass. After the scope the caveat proves nothing,
     /// because whoever holds a token can add it there. That also excludes bound
-    /// tokens that were sold before version 2.3.8, which had it there.
+    /// tokens that were sold before version 2.4.0, which had it there.
     /// [`crate::l402::verify_l402_binding`] runs it on every verification.
     pub fn check_bound(&self, mac: &Macaroon) -> Result<(), String> {
         let predicates = predicates(mac);
@@ -484,7 +484,7 @@ mod tests {
     }
 
     #[test]
-    fn bound_token_sold_before_2_3_8_only_works_without_requirement() {
+    fn bound_token_sold_before_2_4_0_only_works_without_requirement() {
         // The bound caveat came last, just where a holder adds one.
         let sold = ["RequestPath = /mcp", "RequestMethod = POST", "McpTool = search"];
         let (mac, preimage) = mint_2_3_7(&sold.map(String::from));

@@ -57,7 +57,7 @@ pub(crate) fn verification_keys<C: AsRef<[u8]>>(root_key: &[u8], caveats: &[C]) 
 ///
 /// Build `caveats` with [`crate::caveats::RequestBinding::to_caveats`]. A token without a
 /// scope or a method can only be used with exactly the caveats it was sold with, and versions
-/// before 2.3.8 don't accept it.
+/// before 2.4.0 don't accept it.
 pub fn get_macaroon_as_string(
     payment_hash: PaymentHash,
     caveats: Vec<String>,

@@ -238,7 +238,7 @@ mod tests {
 /// consumers can't accidentally omit the guard.
 ///
 /// A token that was sold without a scope or a method is rejected. One that was
-/// sold before version 2.3.8 still works, for every path or method that its
+/// sold before version 2.4.0 still works, for every path or method that its
 /// caveats allow: its holder could add the missing caveat, so requiring one
 /// would stop nobody. Only a new root key ends such tokens.
 pub fn verify_l402_binding(
@@ -256,6 +256,9 @@ pub fn verify_l402_binding(
 ///
 /// A verifier only judges the caveats that a token has, so it accepts one that lacks a scope,
 /// a method or a bound caveat. If that matters, use [`verify_l402_binding`].
+///
+/// Use a new `verifier` for each token. This adds the token's preimage to it, so one that is
+/// kept grows with every call.
 pub fn verify_l402_with_verifier(
     mac: &Macaroon,
     verifier: &mut Verifier,

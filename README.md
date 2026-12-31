@@ -75,7 +75,7 @@ for `GET` will not satisfy a `POST`. Hand-rolled caveat lists frequently omit
 this, and a token that ignores the method is a token that can be replayed
 against a different handler on the same path. `verify_l402_binding` rejects
 tokens that were sold without a scope or a method. Those sold before version
-2.3.8 can't be told apart and keep working for every method; to end them, change
+2.4.0 can't be told apart and keep working for every method; to end them, change
 the root key.
 
 **Use `verify_l402_binding` where scope matters.** The older `verify_l402`,
@@ -97,7 +97,7 @@ it.
 sold with every caveat added by `with_bound`, and with exactly the bound value.
 Whoever holds a token can add caveats to it, but only at the end. So
 `to_caveats` puts the bound ones first, and one that comes after the scope
-doesn't count. Bound tokens that were sold before version 2.3.8 had it there and
+doesn't count. Bound tokens that were sold before version 2.4.0 had it there and
 have to be bought again. The check runs in `RequestBinding::check_bound`,
 outside the `Verifier`, so code that builds its own verifier from
 `binding.verifier()` must call `check_bound` too.
@@ -127,18 +127,21 @@ Ensure that you create a `.env` file based on the provided `.env_example` and co
 
 `ROOT_KEY` signs every token, so whoever knows or guesses it can make tokens without paying. Set it to at least 32 random bytes, e.g. from `openssl rand -hex 32`. A blank one is refused. Changing it invalidates every token sold so far.
 
-### Upgrading from 2.3.8: tokens follow the L402 spec
+### Upgrading from 2.3.7
+
+**Tokens.** The ones you have sold keep working. Only those with a `with_bound`
+caveat have to be bought again, for the reason given under
+[Caveats](#caveats-what-a-token-is-bound-to).
 
 New tokens have the [format of the L402 spec](https://github.com/lightninglabs/L402/blob/master/macaroon-spec.md),
-so Lightning Labs' clients can pay for them. Tokens you have sold keep working.
+so Lightning Labs' clients can pay for them. If your code reads the payment hash
+from a token, check the length of the identifier first. In new tokens it has 66
+bytes, and the hash is `mac.identifier()[2..34]`. In older ones it has 32 bytes
+and is the hash itself.
 
-If your code reads the payment hash from a token, it's now in
-`mac.identifier()[2..34]`. In older tokens it's the whole identifier.
-
-### Upgrading from 2.3.7: `libmacaroon` replaces `macaroon`
-
-`macaroon` 0.3 depends on `sodiumoxide`, which is no longer maintained, so 2.3.8
-uses `libmacaroon` 0.4. The `Macaroon` and `Verifier` types come from there in:
+**`libmacaroon` replaces `macaroon`.** `macaroon` 0.3 depends on `sodiumoxide`,
+which is no longer maintained, so 2.4.0 uses `libmacaroon` 0.4. The `Macaroon`
+and `Verifier` types come from there in:
 
 - `utils::parse_l402_header` and `utils::get_macaroon_from_string`
 - `l402::verify_l402`, `l402::verify_l402_binding` and
@@ -161,10 +164,6 @@ Then rename `macaroon::` to `libmacaroon::` in your code and adapt the calls:
 - `macaroon::initialize()` is no longer needed. Remove it.
 
 `libmacaroon` lists [all the differences](https://github.com/connyay/libmacaroon/blob/v0.4.0/README.md#api-changes-from-macaroon-030).
-
-The new crate doesn't invalidate tokens you have sold. Only those with a
-`with_bound` caveat have to be bought again, for the reason given under
-[Caveats](#caveats-what-a-token-is-bound-to).
 
 ## Example
 ```rust
